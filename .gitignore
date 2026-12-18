@@ -1,0 +1,45 @@
+# Python & Virtualenv
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Local personal config, API keys & runtime data (NEVER commit)
+config.json
+data/
+models/
+
+# Audio, video & model binary files
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.mp4
+*.mkv
+*.webm
+*.onnx
+*.gguf
+*.bin
+*.tar.bz2
+*.part
+
+# Exported personal documents
+*.docx
+*.pdf
+!README.md
+
+# Local backups & OS / IDE clutter
+_ui_backup*/
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.log
