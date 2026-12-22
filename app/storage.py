@@ -3,12 +3,28 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
+import tempfile
 from datetime import datetime
 from pathlib import Path
 
 from app.models import MeetingRecord
+
+
+def atomic_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 class MeetingStorage:
@@ -35,27 +51,50 @@ class MeetingStorage:
         return meeting_id, folder, clean_title
 
     def meeting_dir(self, meeting_id: str) -> Path:
+        if not meeting_id or Path(meeting_id).name != meeting_id or meeting_id in {".", ".."}:
+            raise ValueError("会议编号无效")
         return self.base_dir / meeting_id
 
-    def save_meeting(self, record: MeetingRecord) -> Path:
+    def save_meeting(self, record: MeetingRecord, *, sync_all=False) -> Path:
         folder = self.meeting_dir(record.meeting_id)
         folder.mkdir(parents=True, exist_ok=True)
         meta_path = folder / "meeting.json"
-        meta_path.write_text(
-            json.dumps(record.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        # Also keep human-readable transcript & minutes synced inside the meeting folder
-        if record.segments:
-            (folder / "transcript.txt").write_text(
-                record.format_transcript_text(include_timestamps=True),
-                encoding="utf-8",
-            )
-        if record.minutes_markdown.strip():
-            (folder / "minutes.md").write_text(
-                record.minutes_markdown,
-                encoding="utf-8",
-            )
+        previous = self.load_meeting(record.meeting_id)
+        if (
+            previous
+            and previous.minutes_markdown.strip()
+            and previous.minutes_markdown != record.minutes_markdown
+        ):
+            record.versions = (
+                previous.versions
+                + [
+                    {
+                        "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                        "md": previous.minutes_markdown,
+                        "model": previous.llm_model_used,
+                    }
+                ]
+            )[-10:]
+        atomic_text(meta_path, json.dumps(record.to_dict(), ensure_ascii=False, indent=2))
+        for name, text in (
+            ("transcript.txt", record.format_transcript_text()),
+            ("minutes.md", record.minutes_markdown),
+        ):
+            if text.strip():
+                # Avoid rewriting a long transcript or locked sidecar on a task-only change.
+                if not sync_all and previous and (folder / name).is_file():
+                    old = (
+                        previous.format_transcript_text()
+                        if name == "transcript.txt"
+                        else previous.minutes_markdown
+                    )
+                    if old == text:
+                        continue
+                atomic_text(folder / name, text)
+            elif sync_all or (
+                previous and (previous.segments if name == "transcript.txt" else previous.minutes_markdown)
+            ):
+                (folder / name).unlink(missing_ok=True)
         return meta_path
 
     def load_meeting(self, meeting_id: str) -> MeetingRecord | None:
@@ -64,6 +103,7 @@ class MeetingStorage:
             return None
         try:
             data = json.loads(meta_path.read_text(encoding="utf-8"))
+            data["meeting_id"] = meeting_id
             return MeetingRecord.from_dict(data)
         except Exception:
             return None
@@ -73,13 +113,14 @@ class MeetingStorage:
         self.base_dir.mkdir(parents=True, exist_ok=True)
         records: list[MeetingRecord] = []
         for entry in sorted(self.base_dir.iterdir(), reverse=True):
-            if not entry.is_dir():
+            if not entry.is_dir() or entry.is_symlink():
                 continue
             meta_path = entry / "meeting.json"
             if not meta_path.exists():
                 continue
             try:
                 data = json.loads(meta_path.read_text(encoding="utf-8"))
+                data["meeting_id"] = entry.name
                 records.append(MeetingRecord.from_dict(data))
             except Exception:
                 continue
@@ -101,7 +142,7 @@ class MeetingStorage:
                 p = Path(raw_path)
                 # Only delete files residing inside this meeting folder (safety guard)
                 try:
-                    if p.exists() and p.is_file() and str(p.resolve()).startswith(str(folder.resolve())):
+                    if p.exists() and p.is_file() and p.resolve().is_relative_to(folder.resolve()):
                         candidates.add(p)
                 except Exception:
                     continue

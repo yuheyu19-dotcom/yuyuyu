@@ -1,17 +1,17 @@
-"""Custom widgets and dialogs: VU meter, model downloader, LLM/API setup, voiceprint DB, glossary, speaker rename, settings."""
+"""Dialogs: model downloader, LLM/API setup, voiceprint DB, glossary, speaker naming, settings."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QThread, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
-    QDialog,
     QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -19,22 +19,23 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
-    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QRadioButton,
+    QScrollArea,
     QSpinBox,
+    QStackedWidget,
     QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from app import __app_name__, __version__
 from app.audio_recorder import list_audio_devices
 from app.config import AppConfig
 from app.glossary import Glossary
@@ -47,52 +48,28 @@ from app.summarizer import (
     start_local_ollama_background,
 )
 from app.transcriber import OfflineMeetingTranscriber
-from app.ui.styles import C, polish_combos
+from app.ui import icons
+from app.ui.components import divider
+from app.ui.feedback import AppDialog, FormDialog, ToggleSwitch, ask_text, confirm, inform
+from app.ui.styles import C, create_app_icon, polish_combos
 from app.voiceprint_db import VoiceprintDB
-
-
-class LevelMeter(QWidget):
-    """Segmented audio level meter (fast attack, smooth release) for mic & system loopback."""
-
-    def __init__(self, accent_hex: str = C["red"], parent: QWidget | None = None, segments: int = 16) -> None:
-        super().__init__(parent)
-        self._level = 0.0
-        self._accent = QColor(accent_hex)
-        self._segments = max(4, segments)
-        self.setFixedHeight(10)
-        self.setMinimumWidth(80)
-
-    def set_level(self, value: float) -> None:
-        target = max(0.0, min(1.0, float(value)))
-        shown = target if target >= self._level else self._level * 0.78 + target * 0.22
-        if abs(shown - self._level) > 0.004:
-            self._level = shown
-            self.update()
-
-    def reset(self) -> None:
-        self._level = 0.0
-        self.update()
-
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        n = self._segments
-        gap = 2.0
-        h = float(self.height())
-        w = (self.width() - gap * (n - 1)) / n
-        lit = int(round(self._level * n))
-        off = QColor(self._accent)
-        off.setAlphaF(0.16)
-        for i in range(n):
-            p.setBrush(self._accent if i < lit else off)
-            p.drawRoundedRect(QRectF(i * (w + gap), 0, w, h), 2, 2)
-        p.end()
 
 
 # ---------------------------------------------------------------------------
 # Offline ONNX Model Download Dialog
 # ---------------------------------------------------------------------------
+
+
+_winding_down: list[QThread] = []
+
+
+def _stop_worker(worker) -> None:
+    """Cancel a dialog's background download; keep it referenced until it has really ended."""
+    _winding_down[:] = [w for w in _winding_down if w.isRunning()]
+    if worker is not None and worker.isRunning():
+        worker.cancel()
+        if not worker.wait(1500):
+            _winding_down.append(worker)
 
 
 class _ModelDownloadWorker(QThread):
@@ -120,14 +97,14 @@ class _ModelDownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class ModelSetupDialog(QDialog):
+class ModelSetupDialog(AppDialog):
     """Shows local sherpa-onnx model status and lets the user download all with one click."""
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.config = config
         self._worker: _ModelDownloadWorker | None = None
-        self.setWindowTitle("离线语音与说话人模型管理")
+        self.setWindowTitle("离线语音模型")
         self.setMinimumWidth(620)
         self._build_ui()
         self._refresh_status()
@@ -177,7 +154,7 @@ class ModelSetupDialog(QDialog):
             self.status_labels[spec.key] = badge
 
             row.addLayout(left, 1)
-            row.addWidget(badge)
+            row.addWidget(badge, 0, Qt.AlignmentFlag.AlignVCenter)
             card_layout.addLayout(row)
         layout.addWidget(card)
 
@@ -281,26 +258,26 @@ class ModelSetupDialog(QDialog):
         self.download_btn.setEnabled(False)
 
     def _on_finished(self) -> None:
+        self._worker.wait()  # result signal arrives just before the thread ends
         self._worker = None
         self.cancel_dl_btn.setVisible(False)
         self.progress_bar.setValue(100)
         self._refresh_status()
-        QMessageBox.information(self, "下载完成", "所有离线语音识别与声纹模型已准备就绪！")
+        inform(self, "语音模型准备好了", "现在断网也能把会议转成文字了。")
 
     def _on_failed(self, err: str) -> None:
+        self._worker.wait()  # result signal arrives just before the thread ends
         self._worker = None
         self.cancel_dl_btn.setVisible(False)
         self.progress_bar.setVisible(False)
         self.progress_label.setText(f"提示：{err}")
         self._refresh_status()
         if "取消" not in err:
-            QMessageBox.warning(self, "下载未完成", err)
+            inform(self, "下载没有完成", err, kind="warn")
 
-    def closeEvent(self, event) -> None:  # noqa: N802
-        if self._worker and self._worker.isRunning():
-            self._worker.cancel()
-            self._worker.wait(2000)
-        super().closeEvent(event)
+    def done(self, result: int) -> None:  # every way of closing ends here
+        _stop_worker(self._worker)
+        super().done(result)
 
 
 # ---------------------------------------------------------------------------
@@ -335,8 +312,10 @@ class _OllamaPullWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class LLMSetupDialog(QDialog):
+class LLMSetupDialog(FormDialog):
     """Unified dialog supporting both 100% Local Ollama and Cloud OpenAI-compatible APIs."""
+
+    unsaved_text = "现在关闭，纪要仍会用原来的大模型来写。要保存刚才的设置吗？"
 
     RECOMMENDED_OLLAMA = [
         ("qwen2.5:7b", "通义千问 2.5 7B（约 4.7GB，RTX 3060 6GB 强烈推荐）"),
@@ -349,10 +328,11 @@ class LLMSetupDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self._pull_worker: _OllamaPullWorker | None = None
-        self.setWindowTitle("大模型引擎配置（本地 Ollama / 云端 API）")
+        self.setWindowTitle("纪要大模型")
         self.setMinimumWidth(650)
         self._build_ui()
         self._refresh_ollama()
+        self.mark_clean()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -365,7 +345,7 @@ class LLMSetupDialog(QDialog):
         mode_row = QHBoxLayout(mode_card)
         mode_row.setContentsMargins(14, 10, 14, 10)
         mode_row.addWidget(QLabel("当前启用引擎："))
-        self.radio_ollama = QRadioButton("本地 Ollama（100% 离线隐私）")
+        self.radio_ollama = QRadioButton("Ollama（建议连接本机服务）")
         self.radio_cloud = QRadioButton("云端 / OpenAI 兼容 API（DeepSeek / 通义千问等，无独显可用）")
         mode_row.addWidget(self.radio_ollama)
         mode_row.addWidget(self.radio_cloud)
@@ -429,10 +409,10 @@ class LLMSetupDialog(QDialog):
         pull_v.addWidget(self.pull_bar)
         ov.addWidget(pull_group)
 
-        guide_group = QGroupBox("尚未安装 Ollama？（自动设模型目录到 E 盘防占满 C 盘）")
+        guide_group = QGroupBox("尚未安装 Ollama？")
         gv = QVBoxLayout(guide_group)
         tip = QLabel(
-            "点击下方按钮会打开终端将 OLLAMA_MODELS 设为 E:\\OllamaModels 并通过 winget 安装 Ollama；"
+            "安装时优先沿用 OLLAMA_MODELS。未设置时优先使用 E 盘，没有 E 盘则使用用户目录。"
             "安装完毕后点上方「检测连接」即可拉取 qwen2.5:7b。"
         )
         tip.setWordWrap(True)
@@ -440,7 +420,7 @@ class LLMSetupDialog(QDialog):
         gv.addWidget(tip)
 
         install_row = QHBoxLayout()
-        winget_btn = QPushButton("打开终端：设模型到 E 盘并安装 Ollama")
+        winget_btn = QPushButton("打开终端安装 Ollama")
         winget_btn.clicked.connect(self._launch_install_terminal)
         start_btn = QPushButton("启动本机 Ollama")
         start_btn.clicked.connect(self._start_ollama_service)
@@ -457,7 +437,7 @@ class LLMSetupDialog(QDialog):
         cv.setSpacing(10)
 
         cloud_intro = QLabel(
-            "如果希望更强的长文总结质量，或分享给无独立显卡的同事使用，可直接配置 DeepSeek、通义千问等 OpenAI 兼容 API（仅发送整理后的文字逐字稿，不上传录音文件）。"
+            "如果希望更强的长文总结质量，或分享给无独立显卡的同事使用，可直接配置 DeepSeek、通义千问等 OpenAI 兼容 API（发送逐字稿、相关纪要、热词及提问等文字，不上传录音文件）。"
         )
         cloud_intro.setWordWrap(True)
         cloud_intro.setObjectName("MutedLabel")
@@ -582,9 +562,9 @@ class LLMSetupDialog(QDialog):
         key = self.api_key_edit.text().strip()
         self.cloud_status_lbl.setText("正在检测...")
         ok, models, msg = check_cloud_api_status(url, key)
-        self.cloud_status_lbl.setText(msg)
+        self.cloud_status_lbl.setText(f"{msg}，点「保存并应用」后生效" if ok else msg)
         self.cloud_status_lbl.setStyleSheet(
-            f"color: {C['green'] if ok else C['red_text']}; font-weight: 700;"
+            f"color: {C['brand_text'] if ok else C['red_text']}; font-weight: 700;"
         )
         if ok and models:
             cur = self.cloud_model_combo.currentText().strip()
@@ -603,7 +583,7 @@ class LLMSetupDialog(QDialog):
         if ok:
             if models:
                 self.ollama_status_lbl.setText(f"已连接（检测到 {len(models)} 个本地模型）")
-                self.ollama_status_lbl.setStyleSheet(f"color: {C['green']}; font-weight: 700;")
+                self.ollama_status_lbl.setStyleSheet(f"color: {C['brand_text']}; font-weight: 700;")
                 self.installed_combo.addItems(models)
                 self.installed_combo.setCurrentText(current_text if current_text in models else models[0])
             else:
@@ -618,7 +598,10 @@ class LLMSetupDialog(QDialog):
             self.pull_btn.setEnabled(False)
 
     def _launch_install_terminal(self) -> None:
-        target_models_dir = "E:\\OllamaModels" if Path("E:/").exists() else str(Path.home() / "OllamaModels")
+        target_models_dir = os.environ.get("OLLAMA_MODELS") or (
+            "E:\\OllamaModels" if Path("E:/").exists() else str(Path.home() / "OllamaModels")
+        )
+        target_models_dir = target_models_dir.replace("'", "''")
         cmd = (
             f"Write-Host '=== 1/3 设置 Ollama 模型存储目录到 {target_models_dir} ===' -ForegroundColor Cyan; "
             f"New-Item -ItemType Directory -Force -Path '{target_models_dir}' | Out-Null; "
@@ -636,7 +619,7 @@ class LLMSetupDialog(QDialog):
             self.pull_status.setText(msg)
             self._refresh_ollama()
         else:
-            QMessageBox.information(self, "未检测到 Ollama", msg)
+            inform(self, "没有找到 Ollama", msg, kind="warn")
 
     def _start_pull(self) -> None:
         model = str(self.rec_combo.currentData())
@@ -663,22 +646,24 @@ class LLMSetupDialog(QDialog):
             self.pull_bar.setValue(min(100, int(completed * 100 / total)))
 
     def _on_pull_ok(self, model_name: str) -> None:
+        self._pull_worker.wait()
         self._pull_worker = None
         self.cancel_pull_btn.setVisible(False)
         self.pull_bar.setValue(100)
         self.pull_status.setText(f"模型 {model_name} 下载完成！")
         self._refresh_ollama()
         self.installed_combo.setCurrentText(model_name)
-        QMessageBox.information(self, "下载完成", f"本地大模型 {model_name} 已下载完毕并自动选中！")
+        inform(self, "大模型下载好了", f"已自动选用 {model_name}。")
 
     def _on_pull_err(self, err: str) -> None:
+        self._pull_worker.wait()
         self._pull_worker = None
         self.cancel_pull_btn.setVisible(False)
         self.pull_bar.setVisible(False)
         self.pull_btn.setEnabled(True)
         self.pull_status.setText(f"提示：{err}")
         if "取消" not in err:
-            QMessageBox.warning(self, "模型拉取失败", err)
+            inform(self, "大模型下载失败", err, kind="warn")
 
     def _save_and_close(self) -> None:
         self.config.llm_provider = "openai_compatible" if self.radio_cloud.isChecked() else "ollama"
@@ -693,11 +678,24 @@ class LLMSetupDialog(QDialog):
         self.config.save()
         self.accept()
 
-    def closeEvent(self, event) -> None:  # noqa: N802
-        if self._pull_worker and self._pull_worker.isRunning():
-            self._pull_worker.cancel()
-            self._pull_worker.wait(2000)
-        super().closeEvent(event)
+    save_form = _save_and_close
+
+    def form_state(self) -> tuple:
+        fields = (
+            self.ollama_url_edit.text().strip(),
+            self.installed_combo.currentText().strip(),
+            self.cloud_url_edit.text().strip(),
+            self.api_key_edit.text().strip(),
+            self.cloud_model_combo.currentText().strip(),
+        )
+        cloud = self.radio_cloud.isChecked()
+        # Just looking at the cloud tab, with no key entered yet, is not a change worth asking about
+        ready = self.config.llm_provider == "openai_compatible" or fields[3] not in ("", "ollama", "local")
+        return (*fields, cloud and ready)
+
+    def done(self, result: int) -> None:  # every way of closing ends here
+        _stop_worker(self._pull_worker)
+        super().done(result)
 
 
 # Backwards-compatible alias
@@ -709,7 +707,7 @@ OllamaSetupDialog = LLMSetupDialog
 # ---------------------------------------------------------------------------
 
 
-class VoiceprintDialog(QDialog):
+class VoiceprintDialog(AppDialog):
     """Manage local known-speaker voiceprints (enroll from clip, rename, delete)."""
 
     def __init__(
@@ -722,7 +720,7 @@ class VoiceprintDialog(QDialog):
         self.config = config
         self.transcriber = transcriber
         self.db = VoiceprintDB(config.voiceprints_path)
-        self.setWindowTitle("本地熟人声纹库")
+        self.setWindowTitle("熟人声纹")
         self.setMinimumSize(540, 440)
         self._build_ui()
         self._reload_list()
@@ -734,7 +732,7 @@ class VoiceprintDialog(QDialog):
 
         tip = QLabel(
             "声纹库基于阿里 3D-Speaker 声纹特征，全部保存在本机。录入同事或自己的声音后，后续开会无需手动重命名即可自动识别出真实姓名。\n"
-            "• 快捷方式：在任意会议中点「重命名发言人」并勾选「存入声纹库」即可一键记住该发言人声音！"
+            "• 快捷方式：在会议页点「发言人」，勾选「存入声纹库」就能记住这个声音。"
         )
         tip.setWordWrap(True)
         tip.setObjectName("MutedLabel")
@@ -769,7 +767,7 @@ class VoiceprintDialog(QDialog):
         self.db.load()
         self.list_widget.clear()
         if not self.db.profiles:
-            item = QListWidgetItem("（声纹库为空：可在会议中点「重命名发言人」存入，或点击下方从单人语音文件录入）")
+            item = QListWidgetItem("还没有录入任何人。可以在会议页点「发言人」存入，或从下面选一段单人录音")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.list_widget.addItem(item)
             return
@@ -788,25 +786,16 @@ class VoiceprintDialog(QDialog):
         )
         if not file_path:
             return
-        name, ok = QInputDialog.getText(
-            self,
-            "录入熟人姓名",
-            "请输入这位发言人的真实姓名或称呼（如：王总 / 张工）：",
-            text=Path(file_path).stem,
-        )
-        if not ok or not name.strip():
+        name = ask_text(self, "这是谁的声音？", "填姓名或称呼，例如王总、张工", Path(file_path).stem, ok="录入")
+        if not name:
             return
         try:
             vec = self.transcriber.extract_voiceprint_from_file(file_path)
             self.db.enroll_embedding(name.strip(), vec)
             self._reload_list()
-            QMessageBox.information(
-                self,
-                "声纹录入成功",
-                f"已成功将「{name.strip()}」的声音存入本地声纹库！下次会议出现该声音时将自动标出姓名。",
-            )
+            inform(self, f"记住{name}的声音了", "下次开会听到这个声音，会自动显示名字。")
         except Exception as exc:
-            QMessageBox.warning(self, "声纹提取失败", str(exc))
+            inform(self, "没能提取声音特征", str(exc), kind="warn")
 
     def _rename_selected(self) -> None:
         item = self.list_widget.currentItem()
@@ -815,9 +804,9 @@ class VoiceprintDialog(QDialog):
         old_name = item.data(Qt.ItemDataRole.UserRole)
         if not old_name:
             return
-        new_name, ok = QInputDialog.getText(self, "重命名声纹档案", "请输入新姓名：", text=old_name)
-        if ok and new_name.strip() and new_name.strip() != old_name:
-            self.db.rename_profile(old_name, new_name.strip())
+        new_name = ask_text(self, "修改名字", "以后听到这个声音，会显示新名字", old_name, ok="保存")
+        if new_name and new_name != old_name:
+            self.db.rename_profile(old_name, new_name)
             self._reload_list()
 
     def _delete_selected(self) -> None:
@@ -827,13 +816,7 @@ class VoiceprintDialog(QDialog):
         name = item.data(Qt.ItemDataRole.UserRole)
         if not name:
             return
-        ans = QMessageBox.question(
-            self,
-            "确认删除声纹",
-            f"确定从声纹库删除「{name}」吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
+        if confirm(self, f"删除{name}的声纹？", "删除后，开会时不会再自动认出这个声音。", ok="删除", danger=True):
             self.db.delete_profile(name)
             self._reload_list()
 
@@ -843,7 +826,7 @@ class VoiceprintDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 
-class GlossaryDialog(QDialog):
+class GlossaryDialog(FormDialog):
     """Edit domain hotwords and deterministic ASR homophone replacements."""
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
@@ -851,9 +834,10 @@ class GlossaryDialog(QDialog):
         self.config = config
         self.glossary = Glossary.load(config.glossary_path)
         self.apply_to_current = False
-        self.setWindowTitle("热词与专有名词纠错词典")
+        self.setWindowTitle("热词词典")
         self.setMinimumSize(580, 500)
         self._build_ui()
+        self.mark_clean()
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -901,6 +885,12 @@ class GlossaryDialog(QDialog):
         btns.addWidget(save_btn)
         layout.addLayout(btns)
 
+    def form_state(self) -> tuple:
+        return self.terms_edit.toPlainText().strip(), self.rep_edit.toPlainText().strip()
+
+    def save_form(self) -> None:
+        self._save()
+
     def _save(self) -> None:
         raw_terms = self.terms_edit.toPlainText()
         terms: list[str] = []
@@ -937,7 +927,7 @@ class GlossaryDialog(QDialog):
 # ---------------------------------------------------------------------------
 
 
-class SpeakerRenameDialog(QDialog):
+class SpeakerRenameDialog(AppDialog):
     """Map raw speaker labels to real names and optionally enroll them into local VoiceprintDB."""
 
     def __init__(
@@ -948,7 +938,7 @@ class SpeakerRenameDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("重命名发言人 & 录入熟人声纹")
+        self.setWindowTitle("标记发言人")
         self.setMinimumWidth(520)
         self._edits: dict[str, QLineEdit] = {}
         self._enroll_cbs: dict[str, QCheckBox] = {}
@@ -967,6 +957,7 @@ class SpeakerRenameDialog(QDialog):
         form.setVerticalSpacing(10)
         for sp in speakers:
             row = QHBoxLayout()
+            row.setSpacing(14)
             edit = QLineEdit(current_aliases.get(sp, ""))
             edit.setPlaceholderText(f"输入真实姓名（当前：{sp}）")
             row.addWidget(edit, 1)
@@ -974,7 +965,7 @@ class SpeakerRenameDialog(QDialog):
             cb = QCheckBox("存入声纹库")
             has_emb = bool(embs.get(sp))
             cb.setEnabled(has_emb)
-            cb.setChecked(has_emb)
+            cb.setChecked(False)
             if not has_emb:
                 cb.setToolTip("该旧记录未包含声纹特征，无法存入声纹库")
             row.addWidget(cb)
@@ -984,8 +975,8 @@ class SpeakerRenameDialog(QDialog):
             self._enroll_cbs[sp] = cb
         layout.addLayout(form)
 
-        self.replace_in_minutes_cb = QCheckBox("同步替换当前会议纪要中的旧称呼")
-        self.replace_in_minutes_cb.setChecked(True)
+        self.replace_in_minutes_cb = QCheckBox("同步修改纪要中的发言人标签和负责人单元格")
+        self.replace_in_minutes_cb.setChecked(False)
         layout.addWidget(self.replace_in_minutes_cb)
 
         buttons = QDialogButtonBox(
@@ -1020,180 +1011,282 @@ class SpeakerRenameDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
-# General Settings Dialog
+# Settings
 # ---------------------------------------------------------------------------
 
 
-class SettingsDialog(QDialog):
-    """Audio devices, diarization/voiceprint thresholds, storage paths, and auto-cleanup."""
+class SettingsDialog(FormDialog):
+    """Settings grouped by task; every row is a plain-language name, one line of help, and a control."""
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.config = config
-        self.setWindowTitle("应用设置")
-        self.setMinimumWidth(580)
+        self.setWindowTitle("设置")
+        self.setMinimumSize(780, 580)
         self._build_ui()
         self._load_audio_devices()
+        self.mark_clean()
+
+    # -- layout helpers -------------------------------------------------------
+
+    def _page(self, title: str) -> QVBoxLayout:
+        scroll = QScrollArea()
+        scroll.setObjectName("PageScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        body.setObjectName("Page")
+        v = QVBoxLayout(body)
+        v.setContentsMargins(30, 24, 30, 24)
+        v.setSpacing(0)
+        head = QLabel(title)
+        head.setObjectName("DialogTitle")
+        v.addWidget(head)
+        v.addSpacing(10)
+        scroll.setWidget(body)
+        self.stack.addWidget(scroll)
+        return v
+
+    @staticmethod
+    def _row(page: QVBoxLayout, name: str, desc: str, control: QWidget, last: bool = False) -> None:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 13, 0, 13)
+        row.setSpacing(24)
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        n = QLabel(name)
+        n.setObjectName("SettingName")
+        text.addWidget(n)
+        if desc:
+            d = QLabel(desc)
+            d.setObjectName("MutedLabel")
+            d.setWordWrap(True)
+            text.addWidget(d)
+        row.addLayout(text, 1)
+        row.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        control.setAccessibleName(name)
+        page.addLayout(row)
+        if not last:
+            page.addWidget(divider())
+
+    @staticmethod
+    def _group(page: QVBoxLayout, title: str) -> None:
+        page.addSpacing(18)
+        lbl = QLabel(title)
+        lbl.setObjectName("SectionTitle")
+        page.addWidget(lbl)
+        page.addSpacing(2)
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 14, 22, 18)
-        layout.setSpacing(6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        body = QHBoxLayout()
+        body.setSpacing(0)
+        outer.addLayout(body, 1)
 
-        audio_group = QGroupBox("声音监听设备与声道设置（仅实时转文字，不保存录音）")
-        af = QFormLayout(audio_group)
-        af.setHorizontalSpacing(14)
-        af.setVerticalSpacing(10)
+        nav = QVBoxLayout()
+        nav.setContentsMargins(12, 14, 12, 12)
+        nav.setSpacing(2)
+        sheet = QFrame()
+        sheet.setObjectName("Sheet")
+        sl = QVBoxLayout(sheet)
+        sl.setContentsMargins(1, 1, 0, 0)
+        sl.setSpacing(0)
+        self.stack = QStackedWidget()
+        sl.addWidget(self.stack, 1)
+        group = QButtonGroup(self)
+        for i, (icon_name, text) in enumerate(
+            (("mic", "录音"), ("waveform", "识别"), ("file_text", "纪要与文件"), ("info", "关于"))
+        ):
+            tab = QPushButton(text)
+            tab.setObjectName("SettingsTab")
+            tab.setCheckable(True)
+            tab.setAutoDefault(False)
+            tab.setIcon(icons.icon(icon_name, C["text2"], on=C["brand"]))
+            tab.setMinimumWidth(148)
+            tab.clicked.connect(lambda _c=False, idx=i: self.stack.setCurrentIndex(idx))
+            group.addButton(tab)
+            nav.addWidget(tab)
+            if i == 0:
+                tab.setChecked(True)
+        nav.addStretch(1)
+        body.addLayout(nav)
+        body.addWidget(sheet, 1)
 
-        self.mic_combo = QComboBox()
-        self.lb_combo = QComboBox()
-        refresh_dev_btn = QPushButton("刷新设备列表")
-        refresh_dev_btn.clicked.connect(self._load_audio_devices)
+        cfg = self.config
 
-        af.addRow("麦克风设备：", self.mic_combo)
-        af.addRow("电脑系统声音（回环）：", self.lb_combo)
-        af.addRow("", refresh_dev_btn)
+        # ---- 录音 ----
+        page = self._page("录音")
+        self.mic_combo, self.lb_combo = QComboBox(), QComboBox()
+        for combo in (self.mic_combo, self.lb_combo):
+            combo.setFixedWidth(280)
+        self._row(page, "麦克风", "收你自己和现场的声音", self.mic_combo)
+        self._row(page, "电脑声音", "收线上会议里其他人的声音", self.lb_combo)
+        refresh = QPushButton("重新检测设备")
+        refresh.setAutoDefault(False)
+        refresh.clicked.connect(self._load_audio_devices)
+        self._row(page, "没找到刚插上的设备？", "", refresh)
+        self.my_name_edit = QLineEdit(cfg.my_speaker_name)
+        self.my_name_edit.setFixedWidth(160)
+        self._row(page, "我的称呼", "线上会议里，你的发言会用这个名字显示", self.my_name_edit)
+        self.echo_cb = ToggleSwitch(cfg.echo_suppression)
+        self._row(page, "外放时减少回声", "没戴耳机时，避免对方的话被麦克风重复录一遍", self.echo_cb, last=True)
+        page.addStretch(1)
 
-        self.my_name_edit = QLineEdit(self.config.my_speaker_name)
-        af.addRow("本机麦克风默认称呼：", self.my_name_edit)
-
-        self.echo_cb = QCheckBox("开启扬声器串音抑制（未戴耳机开外放时，减少远端声音串入麦克风）")
-        self.echo_cb.setChecked(self.config.echo_suppression)
-        af.addRow("", self.echo_cb)
-        layout.addWidget(audio_group)
-
-        asr_group = QGroupBox("离线识别、音色分离与熟人声纹匹配")
-        sf = QFormLayout(asr_group)
-        sf.setHorizontalSpacing(14)
-        sf.setVerticalSpacing(10)
-
+        # ---- 识别 ----
+        page = self._page("识别")
+        self.live_cb = ToggleSwitch(cfg.live_transcribe)
+        self._row(page, "说话时实时显示文字", "会多占用约一个处理器核心；电脑较慢时可以关掉，结束后仍会完整转写", self.live_cb)
         self.lang_combo = QComboBox()
-        langs = [
-            ("auto", "自动检测（中/英混合推荐）"),
-            ("zh", "强制中文"),
-            ("en", "强制英文"),
-            ("yue", "粤语"),
-            ("ja", "日语"),
-            ("ko", "韩语"),
-        ]
-        for code, label in langs:
+        self.lang_combo.setFixedWidth(200)
+        for code, label in (
+            ("auto", "自动（中英混合）"), ("zh", "中文"), ("en", "英文"), ("yue", "粤语"), ("ja", "日语"), ("ko", "韩语"),
+        ):
             self.lang_combo.addItem(label, code)
-        idx = self.lang_combo.findData(self.config.asr_language)
-        if idx >= 0:
-            self.lang_combo.setCurrentIndex(idx)
-        sf.addRow("识别语言：", self.lang_combo)
-
-        self.diar_cb = QCheckBox("启用按音色区分发言人（电脑音频/导入文件自动区分 发言人A / B / C...）")
-        self.diar_cb.setChecked(self.config.enable_diarization)
-        sf.addRow("", self.diar_cb)
-
-        self.diar_mic_cb = QCheckBox("双轨模式下也对本地麦克风按音色区分多人（适合身旁还有同事说话时）")
-        self.diar_mic_cb.setChecked(self.config.diarize_mic_in_dual)
-        sf.addRow("", self.diar_mic_cb)
-
+        self.lang_combo.setCurrentIndex(max(0, self.lang_combo.findData(cfg.asr_language)))
+        self._row(page, "识别语言", "", self.lang_combo)
+        self.diar_cb = ToggleSwitch(cfg.enable_diarization)
+        self._row(page, "区分不同的发言人", "按声音把每个人的话分开", self.diar_cb)
+        self.diar_mic_cb = ToggleSwitch(cfg.diarize_mic_in_dual)
+        self._row(page, "线上会议时，也区分我身边的人", "适合几个人围着一台电脑开会", self.diar_mic_cb)
         self.spk_spin = QSpinBox()
         self.spk_spin.setRange(0, 15)
-        self.spk_spin.setSpecialValueText("自动判断人数")
-        self.spk_spin.setValue(self.config.expected_speakers)
-        sf.addRow("预期发言人数：", self.spk_spin)
-
+        self.spk_spin.setSpecialValueText("自动判断")
+        self.spk_spin.setValue(cfg.expected_speakers)
+        self.spk_spin.setFixedWidth(120)
+        self._row(page, "发言人数", "知道有几个人开会时，填上会分得更准", self.spk_spin, last=True)
+        self._group(page, "高级")
         self.thresh_spin = QDoubleSpinBox()
         self.thresh_spin.setRange(0.20, 0.65)
         self.thresh_spin.setSingleStep(0.02)
-        self.thresh_spin.setValue(self.config.speaker_similarity_threshold)
-        self.thresh_spin.setToolTip(
-            "3D-Speaker 音色聚类阈值（默认 0.36）：调高更容易拆出更多发言人；调低更倾向合并相近音色"
-        )
-        sf.addRow("音色区分灵敏度：", self.thresh_spin)
-
+        self.thresh_spin.setValue(cfg.speaker_similarity_threshold)
+        self._row(page, "区分灵敏度", "同一个人被拆成几个就调低，不同的人混在一起就调高（默认 0.36）", self.thresh_spin)
         self.vp_match_spin = QDoubleSpinBox()
         self.vp_match_spin.setRange(0.32, 0.75)
         self.vp_match_spin.setSingleStep(0.02)
-        self.vp_match_spin.setValue(self.config.voiceprint_match_threshold)
-        self.vp_match_spin.setToolTip(
-            "与本地声纹库自动认人的相似度门槛（默认 0.48）：调高更严谨防误认，调低更容易匹配熟人"
-        )
-        sf.addRow("声纹库自动认人阈值：", self.vp_match_spin)
-
+        self.vp_match_spin.setValue(cfg.voiceprint_match_threshold)
+        self._row(page, "认人严格程度", "认错人就调高，认不出熟人就调低（默认 0.48）", self.vp_match_spin)
         self.threads_spin = QSpinBox()
         self.threads_spin.setRange(1, 16)
-        self.threads_spin.setValue(self.config.num_threads)
-        sf.addRow("CPU 推理线程数：", self.threads_spin)
-        layout.addWidget(asr_group)
+        self.threads_spin.setValue(cfg.num_threads)
+        self._row(page, "识别使用的线程数", "越多越快，也越占处理器（默认 4）", self.threads_spin, last=True)
+        for spin in (self.thresh_spin, self.vp_match_spin, self.threads_spin):
+            spin.setFixedWidth(120)
+        page.addStretch(1)
 
-        beh_group = QGroupBox("文档与存储偏好")
-        bf = QFormLayout(beh_group)
-        bf.setHorizontalSpacing(14)
-        bf.setVerticalSpacing(10)
-
-        data_row = QHBoxLayout()
-        self.data_dir_edit = QLineEdit(self.config.data_dir)
-        data_btn = QPushButton("选择...")
+        # ---- 纪要与文件 ----
+        page = self._page("纪要与文件")
+        self.auto_sum_cb = ToggleSwitch(cfg.auto_summarize_after_transcribe)
+        self._row(page, "录音结束后自动写纪要", "关闭后，可以在会议页手动生成", self.auto_sum_cb)
+        self.expand_cb = ToggleSwitch(cfg.expand_local_search)
+        self._row(page, "长会议检索时扩展同义词", "仅在本机 Ollama 可用时生效，可能稍慢", self.expand_cb)
+        self.exp_tr_cb = ToggleSwitch(cfg.export_include_transcript)
+        self._row(page, "导出时默认选中完整逐字稿", "放在 Word / Markdown 的附录里", self.exp_tr_cb)
+        folder = QWidget()
+        fl = QHBoxLayout(folder)
+        fl.setContentsMargins(0, 0, 0, 0)
+        fl.setSpacing(6)
+        self.data_dir_edit = QLineEdit(cfg.data_dir)
+        self.data_dir_edit.setFixedWidth(230)
+        self.data_dir_edit.setToolTip(cfg.data_dir)
+        data_btn = QPushButton("更改")
+        data_btn.setAutoDefault(False)
         data_btn.clicked.connect(self._browse_data_dir)
-        data_row.addWidget(self.data_dir_edit, 1)
-        data_row.addWidget(data_btn)
-        bf.addRow("会议文档存储目录：", data_row)
+        fl.addWidget(self.data_dir_edit)
+        fl.addWidget(data_btn)
+        self._row(page, "会议保存位置", "包括逐字稿、纪要版本、待办及声纹特征", folder)
+        self.tray_cb = ToggleSwitch(cfg.minimize_to_tray)
+        self._row(page, "关闭窗口后留在托盘", "从右下角图标随时开始录音", self.tray_cb, last=True)
+        page.addStretch(1)
 
-        self.auto_sum_cb = QCheckBox("文字转写完成后自动调用大模型生成结构化会议纪要")
-        self.auto_sum_cb.setChecked(self.config.auto_summarize_after_transcribe)
-        bf.addRow("", self.auto_sum_cb)
-
-        privacy_note = QLabel(
-            "隐私说明：会议监听产生的临时音频仅用于离线转写与声纹识别，结束后自动彻底销毁，本地仅保存文字与文档。"
+        # ---- 关于 ----
+        page = self._page("关于")
+        about = QHBoxLayout()
+        about.setSpacing(16)
+        logo = QLabel()
+        logo.setPixmap(create_app_icon().pixmap(56, 56))
+        about.addWidget(logo)
+        names = QVBoxLayout()
+        names.setSpacing(3)
+        n = QLabel(__app_name__)
+        n.setObjectName("DialogTitle")
+        ver = QLabel(f"版本 {__version__} · 开源软件，MIT 许可")
+        ver.setObjectName("MutedLabel")
+        names.addWidget(n)
+        names.addWidget(ver)
+        about.addLayout(names, 1)
+        page.addSpacing(8)
+        page.addLayout(about)
+        self._group(page, "隐私")
+        privacy = QLabel(
+            "录音在本机临时缓存，转写结束后清理。会议文件可能包含发言人声纹特征，只有勾选入库后才用于日后认人。"
+            "使用外部推理服务时，可能发送会议标题、逐字稿、纪要、热词和问答文字。录音不会上传。"
         )
-        privacy_note.setWordWrap(True)
-        privacy_note.setObjectName("MutedLabel")
-        bf.addRow("", privacy_note)
+        privacy.setObjectName("DialogBody")
+        privacy.setWordWrap(True)
+        page.addSpacing(4)
+        page.addWidget(privacy)
+        page.addStretch(1)
 
-        self.exp_tr_cb = QCheckBox("导出 Markdown / Word 时在附录中包含完整发言逐字稿")
-        self.exp_tr_cb.setChecked(self.config.export_include_transcript)
-        bf.addRow("", self.exp_tr_cb)
-
-        self.tray_cb = QCheckBox("关闭主窗口时最小化到右下角系统托盘（不退出程序）")
-        self.tray_cb.setChecked(self.config.minimize_to_tray)
-        bf.addRow("", self.tray_cb)
-        layout.addWidget(beh_group)
-
-        buttons = QDialogButtonBox(
-            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
-        )
-        buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存设置")
-        buttons.button(QDialogButtonBox.StandardButton.Save).setObjectName("PrimaryBtn")
-        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
-        buttons.accepted.connect(self._save)
-        buttons.rejected.connect(self.reject)
-        layout.addSpacing(10)
-        layout.addWidget(buttons)
+        foot = QHBoxLayout()
+        foot.setContentsMargins(20, 12, 20, 16)
+        foot.setSpacing(8)
+        foot.addStretch(1)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("保存")
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.setDefault(True)
+        save_btn.clicked.connect(self._save)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(save_btn)
+        sl.addWidget(divider())
+        sl.addLayout(foot)
         polish_combos(self)
 
     def _load_audio_devices(self) -> None:
         mics, loopbacks, def_mic, def_lb = list_audio_devices()
-        self.mic_combo.clear()
-        self.mic_combo.addItem("系统默认麦克风（自动检测）", -1)
-        for m in mics:
-            tag = " [默认]" if m.index == def_mic else ""
-            self.mic_combo.addItem(f"{m.name}{tag}", m.index)
-        mi = self.mic_combo.findData(self.config.mic_device_index)
-        self.mic_combo.setCurrentIndex(mi if mi >= 0 else 0)
-
-        self.lb_combo.clear()
-        self.lb_combo.addItem("系统默认扬声器输出（自动检测）", -1)
-        for lb in loopbacks:
-            tag = " [默认]" if lb.index == def_lb else ""
-            self.lb_combo.addItem(f"{lb.name}{tag}", lb.index)
-        li = self.lb_combo.findData(self.config.loopback_device_index)
-        self.lb_combo.setCurrentIndex(li if li >= 0 else 0)
+        for combo, devices, default, saved, auto in (
+            (self.mic_combo, mics, def_mic, self.config.mic_device_index, "跟随系统默认"),
+            (self.lb_combo, loopbacks, def_lb, self.config.loopback_device_index, "跟随系统默认"),
+        ):
+            combo.clear()
+            combo.addItem(auto, -1)
+            for d in devices:
+                name = d.name.replace("[Loopback]", "").strip()
+                combo.addItem(f"{name}（当前默认）" if d.index == default else name, d.index)
+                combo.setItemData(combo.count() - 1, d.name, Qt.ItemDataRole.ToolTipRole)
+            found = combo.findData(saved)
+            combo.setCurrentIndex(found if found >= 0 else 0)
 
     def _browse_data_dir(self) -> None:
-        chosen = QFileDialog.getExistingDirectory(self, "选择会议数据存储目录", self.data_dir_edit.text())
+        chosen = QFileDialog.getExistingDirectory(self, "选择会议保存位置", self.data_dir_edit.text())
         if chosen:
             self.data_dir_edit.setText(chosen)
+
+    def form_state(self) -> tuple:
+        toggles = (self.echo_cb, self.live_cb, self.diar_cb, self.diar_mic_cb, self.auto_sum_cb, self.expand_cb, self.exp_tr_cb, self.tray_cb)
+        spins = (self.spk_spin, self.thresh_spin, self.vp_match_spin, self.threads_spin)
+        return (
+            *(c.currentData() for c in (self.mic_combo, self.lb_combo, self.lang_combo)),
+            *(t.isChecked() for t in toggles),
+            *(round(float(x.value()), 3) for x in spins),
+            self.my_name_edit.text().strip(),
+            self.data_dir_edit.text().strip(),
+        )
+
+    def save_form(self) -> None:
+        self._save()
 
     def _save(self) -> None:
         self.config.mic_device_index = int(self.mic_combo.currentData())
         self.config.loopback_device_index = int(self.lb_combo.currentData())
         self.config.my_speaker_name = self.my_name_edit.text().strip() or "我"
         self.config.echo_suppression = self.echo_cb.isChecked()
+        self.config.live_transcribe = self.live_cb.isChecked()
         self.config.asr_language = str(self.lang_combo.currentData())
         self.config.enable_diarization = self.diar_cb.isChecked()
         self.config.diarize_mic_in_dual = self.diar_mic_cb.isChecked()
@@ -1203,6 +1296,7 @@ class SettingsDialog(QDialog):
         self.config.num_threads = int(self.threads_spin.value())
         self.config.data_dir = self.data_dir_edit.text().strip() or self.config.data_dir
         self.config.auto_summarize_after_transcribe = self.auto_sum_cb.isChecked()
+        self.config.expand_local_search = self.expand_cb.isChecked()
         self.config.export_include_transcript = self.exp_tr_cb.isChecked()
         self.config.minimize_to_tray = self.tray_cb.isChecked()
         self.config.save()

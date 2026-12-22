@@ -123,6 +123,10 @@ def list_audio_devices() -> tuple[list[AudioDeviceInfo], list[AudioDeviceInfo], 
     return mics, loopbacks, default_mic, default_loopback
 
 
+# (track, start_sample, samples): 16 kHz mono float32 aligned to the shared recording clock
+SampleSink = Callable[[str, int, np.ndarray], None]
+
+
 class _TrackWriter:
     """Thread-safe 16kHz mono PCM WAV writer synchronized to a shared monotonic clock.
 
@@ -138,12 +142,14 @@ class _TrackWriter:
         src_channels: int,
         sample_format: int,
         elapsed_fn: Callable[[], float],
+        sink: Callable[[int, np.ndarray], None] | None = None,
     ) -> None:
         self.wav_path = wav_path
         self.src_sr = int(src_sr)
         self.src_channels = max(1, int(src_channels))
         self.sample_format = sample_format
         self.elapsed_fn = elapsed_fn
+        self._sink = sink
 
         g = math.gcd(TARGET_SAMPLE_RATE, self.src_sr)
         self._up = TARGET_SAMPLE_RATE // g
@@ -213,8 +219,15 @@ class _TrackWriter:
 
             pcm = np.clip(resampled, -1.0, 1.0)
             pcm16 = (pcm * 32767.0).astype(np.int16)
+            start_sample = self.samples_written
             self._wf.writeframes(pcm16.tobytes())
             self.samples_written += len(pcm16)
+
+        if self._sink is not None:
+            try:
+                self._sink(start_sample, pcm)
+            except Exception:
+                self._sink = None  # live captions must never disturb the recording itself
 
     def _write_zeros(self, count: int) -> None:
         chunk_size = TARGET_SAMPLE_RATE * 2
@@ -255,6 +268,7 @@ class DualTrackRecorder:
         self._paused = False
         self._mode = "dual"
         self._output_dir: Path | None = None
+        self._on_samples: SampleSink | None = None
 
         self._start_mono = 0.0
         self._pause_started = 0.0
@@ -291,10 +305,15 @@ class DualTrackRecorder:
         mode: str = "dual",
         mic_device_index: int = -1,
         loopback_device_index: int = -1,
+        on_samples: SampleSink | None = None,
     ) -> list[str]:
-        """Start recording and return any non-fatal warnings."""
+        """Start recording and return any non-fatal warnings.
+
+        ``on_samples`` receives every captured block (from the audio thread) for live captions.
+        """
         if self._recording:
             raise RuntimeError("当前正在录音中")
+        self._on_samples = on_samples
 
         warnings: list[str] = []
         self._output_dir = Path(output_dir)
@@ -334,6 +353,7 @@ class DualTrackRecorder:
                         self._mic_stream, self._mic_writer = self._open_input_stream(
                             device_index=mic_idx,
                             wav_path=self._output_dir / "mic.wav",
+                            track="mic",
                         )
                     except Exception as exc:
                         warnings.append(f"麦克风打开失败（{exc}），将尝试继续其他音轨。")
@@ -346,6 +366,7 @@ class DualTrackRecorder:
                         self._sys_stream, self._sys_writer = self._open_input_stream(
                             device_index=lb_idx,
                             wav_path=self._output_dir / "system.wav",
+                            track="system",
                         )
                     except Exception as exc:
                         warnings.append(f"系统声音回环打开失败（{exc}）。")
@@ -368,8 +389,10 @@ class DualTrackRecorder:
 
         return warnings
 
-    def _open_input_stream(self, device_index: int, wav_path: Path):
+    def _open_input_stream(self, device_index: int, wav_path: Path, track: str):
         assert self._pa is not None
+        on_samples = self._on_samples
+        sink = (lambda start, pcm: on_samples(track, start, pcm)) if on_samples else None
         dev = self._pa.get_device_info_by_index(device_index)
         src_sr = int(dev.get("defaultSampleRate", 48000))
         max_ch = max(1, int(dev.get("maxInputChannels", 1)))
@@ -383,6 +406,7 @@ class DualTrackRecorder:
                 src_channels=channels,
                 sample_format=fmt,
                 elapsed_fn=self.elapsed_seconds,
+                sink=sink,
             )
 
             def _make_cb(w: _TrackWriter):

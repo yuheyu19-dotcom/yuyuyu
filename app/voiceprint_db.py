@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from app.storage import atomic_text
+
 
 MAX_SAMPLES_PER_PROFILE = 8
 
@@ -86,10 +88,7 @@ class VoiceprintDB:
     def save(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"profiles": [p.to_dict() for p in self.profiles]}
-        self.db_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        atomic_text(self.db_path,json.dumps(payload, ensure_ascii=False, indent=2))
 
     def count(self) -> int:
         return len(self.profiles)

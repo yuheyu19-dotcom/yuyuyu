@@ -12,6 +12,7 @@ from __future__ import annotations
 import html
 import re
 from datetime import datetime
+from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import (
@@ -28,6 +29,7 @@ from PySide6.QtGui import (
     QTextFormat,
     QTextFrameFormat,
     QTextLength,
+    QTextTable,
     QTextTableFormat,
 )
 from PySide6.QtWidgets import (
@@ -42,6 +44,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.review import STAMP, seconds, search_text
 from app.models import MeetingRecord, format_timestamp
 from app.ui import icons
 from app.ui.styles import C, FONT_FAMILY, MONO_FAMILY, SELF_COLOR, SPEAKER_COLORS, repolish
@@ -133,30 +136,29 @@ def divider() -> QFrame:
     return line
 
 
-def make_status_row(icon_name: str, text: str, badge: QLabel, tooltip: str, slot) -> QPushButton:
-    """Clickable sidebar row: icon · label ··· badge ›"""
+def make_nav_row(icon_name: str, text: str, tooltip: str, slot, value: QLabel | None = None) -> QPushButton:
+    """Quiet sidebar row: icon · label ··· optional state text"""
     btn = QPushButton()
-    btn.setObjectName("StatusRow")
+    btn.setObjectName("NavRow")
     btn.setCursor(Qt.CursorShape.PointingHandCursor)
     btn.setToolTip(tooltip)
-    btn.setFixedHeight(34)
+    btn.setAccessibleName(text)
     lay = QHBoxLayout(btn)
-    lay.setContentsMargins(8, 0, 6, 0)
-    lay.setSpacing(8)
+    lay.setContentsMargins(10, 0, 10, 0)
+    lay.setSpacing(10)
     ic = QLabel()
     ic.setPixmap(icons.pixmap(icon_name, C["text2"], 16))
     ic.setFixedSize(16, 16)
     lbl = QLabel(text)
-    lbl.setObjectName("StatusRowText")
-    chev = QLabel()
-    chev.setPixmap(icons.pixmap("chevron_right", C["faint"], 14))
-    chev.setFixedSize(14, 14)
+    lbl.setObjectName("NavText")
+    parts = [ic, lbl]
     lay.addWidget(ic)
     lay.addWidget(lbl)
     lay.addStretch(1)
-    lay.addWidget(badge)
-    lay.addWidget(chev)
-    for w in (ic, lbl, badge, chev):
+    if value is not None:
+        lay.addWidget(value)
+        parts.append(value)
+    for w in parts:
         w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
     btn.clicked.connect(slot)
     return btn
@@ -190,18 +192,60 @@ class RichTextView(QTextBrowser):
         self.setObjectName("DocView")
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setOpenExternalLinks(False)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._empty = (empty_icon, empty_title, empty_body)
         self._avatars: dict[str, tuple[str, str, str]] = {}
-        self._margin = 18
+        self._margin = 20
+        self._blocks: list[tuple[object, QColor]] = []  # rounded fills painted behind these frames
         self.document().setDocumentMargin(self._margin)
+
+    def set_empty(self, icon_name: str, title: str, body: str) -> None:
+        self._empty = (icon_name, title, body)
+        self.viewport().update()
 
     def set_document_margin(self, margin: int) -> None:
         self._margin = margin
         self.document().setDocumentMargin(margin)
 
     def setHtml(self, text: str) -> None:  # noqa: N802
+        self._blocks = []
         super().setHtml(text)
         self.document().setDocumentMargin(self._margin)
+        self._adopt_bubbles()
+
+    def clear(self) -> None:
+        self._blocks = []
+        super().clear()
+
+    def _adopt_bubbles(self) -> None:
+        """Qt's rich text has no rounded corners, so find the chat bubbles and paint their shape here."""
+        pending = list(self.document().rootFrame().childFrames())
+        while pending:
+            frame = pending.pop()
+            pending.extend(frame.childFrames())
+            if not isinstance(frame, QTextTable) or frame.rows() != 1 or frame.columns() != 1:
+                continue
+            if frame.cellAt(0, 0).format().toTableCellFormat().leftPadding() == _BUBBLE_PAD:
+                self._blocks.append((frame, QColor(C["brand_soft"])))
+
+    def _paint_blocks(self) -> None:
+        if not self._blocks:
+            return
+        p = QPainter(self.viewport())
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.translate(-self.horizontalScrollBar().value(), -self.verticalScrollBar().value())
+        layout = self.document().documentLayout()
+        for frame, fill in self._blocks:
+            fmt = frame.frameFormat()
+            r = layout.frameBoundingRect(frame).adjusted(
+                fmt.leftMargin(), fmt.topMargin(), -fmt.rightMargin(), -fmt.bottomMargin()
+            )
+            if isinstance(frame, QTextTable):  # Qt reports nested tables shifted by their cell padding
+                r.translate(-_BUBBLE_PAD, -_BUBBLE_PAD_V)
+            p.setBrush(fill)
+            p.drawRoundedRect(r, 11, 11)
+        p.end()
 
     def set_avatars(self, mapping: dict[str, tuple[str, str, str]]) -> None:
         """{key: (letter, fg, bg)}; letter '*' draws the assistant sparkle."""
@@ -226,7 +270,7 @@ class RichTextView(QTextBrowser):
         p.setBrush(QColor(bg))
         p.drawEllipse(QRectF(0, 0, px, px))
         if letter == "*":
-            inner = icons.render_image("sparkle", fg, size * 0.58, dpr)
+            inner = icons.render_image("sparkle", fg, px * 0.62)
             off = (px - inner.width()) / 2
             p.drawImage(QPointF(off, off), inner)
         else:
@@ -241,6 +285,7 @@ class RichTextView(QTextBrowser):
         return img
 
     def paintEvent(self, event) -> None:  # noqa: N802
+        self._paint_blocks()
         super().paintEvent(event)
         if not self.document().isEmpty() or not self._empty:
             return
@@ -283,20 +328,46 @@ class RichTextView(QTextBrowser):
         p.end()
 
 
+def link_timestamps(view):
+    block = view.document().begin()
+    while block.isValid():
+        for match in STAMP.finditer(block.text()):
+            c = QTextCursor(block)
+            # Qt counts UTF-16 units, including surrogate pairs.
+            start = len(block.text()[:match.start()].encode("utf-16-le")) // 2
+            c.setPosition(block.position() + start)
+            c.setPosition(c.position()+len(match[0]), QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setAnchor(True)
+            fmt.setAnchorHref("stamp:" + str(seconds(match[1])))
+            fmt.setForeground(QColor(C["brand_text"]))
+            fmt.setBackground(QColor(C["brand_soft"]))
+            fmt.setFontWeight(600)
+            c.mergeCharFormat(fmt)
+        block = block.next()
+
+
 class MarkdownView(RichTextView):
     """Renders meeting minutes Markdown with document-like typography."""
 
     def __init__(self, empty_icon: str, empty_title: str, empty_body: str, parent: QWidget | None = None) -> None:
         super().__init__(empty_icon, empty_title, empty_body, parent)
-        self.set_document_margin(26)
+        self.set_document_margin(30)
 
     def set_markdown(self, md: str) -> None:
         if not (md or "").strip():
             self.clear()
             return
+        self._blocks = []
+        # Some models omit the blockquote marker even when the template requests it.
+        md = re.sub(r"(?m)^(\*\*核心结论(?:速览)?\*\*.*)$", r"> \1", md,count=1)
         self.setMarkdown(md)
-        style_markdown_document(self.document())
+        for frame in style_markdown_document(self.document()):
+            self._blocks.append((frame, QColor(C["brand_soft"])))
         self.document().setDocumentMargin(self._margin)
+        link_timestamps(self)
+        self.moveCursor(QTextCursor.MoveOperation.Start)
+        self.verticalScrollBar().setValue(0)
 
 
 def _px_format(px: int) -> QTextCharFormat:
@@ -305,11 +376,12 @@ def _px_format(px: int) -> QTextCharFormat:
     return fmt
 
 
-def style_markdown_document(doc: QTextDocument, base_px: int = 14) -> None:
-    """Apply reading typography to a document produced by QTextDocument.setMarkdown()."""
+def style_markdown_document(doc: QTextDocument, base_px: int = 14) -> list:
+    """Apply reading typography to a setMarkdown() document; returns the callout frames to paint."""
     ink = QColor(C["ink"])
     heading_px = {1: 21, 2: 17, 3: 15, 4: 14, 5: 14, 6: 13}
     quote_runs: list[list[int]] = []
+    callouts: list = []
     tables = {}
 
     cursor = QTextCursor(doc)
@@ -390,14 +462,10 @@ def style_markdown_document(doc: QTextDocument, base_px: int = 14) -> None:
         qc.setPosition(start)
         qc.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
         ff = QTextFrameFormat()
-        ff.setBackground(QColor(C["callout"]))
-        ff.setBorder(1)
-        ff.setBorderBrush(QBrush(QColor(C["callout_line"])))
-        ff.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
-        ff.setPadding(12)
+        ff.setPadding(15)
         ff.setTopMargin(2)
-        ff.setBottomMargin(6)
-        qc.insertFrame(ff)
+        ff.setBottomMargin(8)
+        callouts.append(qc.insertFrame(ff))
 
     # Frames (callouts, tables) leave empty paragraphs around them — collapse those to ~1px.
     root = doc.rootFrame()
@@ -416,13 +484,13 @@ def style_markdown_document(doc: QTextDocument, base_px: int = 14) -> None:
         block = block.next()
 
     cursor.endEditBlock()
+    return callouts
 
 
 def _style_table(table, base_px: int) -> None:
     tf: QTextTableFormat = table.format()
-    tf.setBorder(1)
-    tf.setBorderBrush(QBrush(QColor(C["border"])))
-    tf.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+    tf.setBorder(0)
+    tf.setBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_None)
     tf.setBorderCollapse(True)
     tf.setCellSpacing(0)
     tf.setCellPadding(0)
@@ -450,10 +518,11 @@ def _style_table(table, base_px: int) -> None:
             cfmt = cell.format().toTableCellFormat()
             cfmt.setLeftPadding(10)
             cfmt.setRightPadding(10)
-            cfmt.setTopPadding(7)
-            cfmt.setBottomPadding(7)
-            if r == 0:
-                cfmt.setBackground(QColor(C["surface2"]))
+            cfmt.setTopPadding(9)
+            cfmt.setBottomPadding(9)
+            cfmt.setBottomBorder(1)
+            cfmt.setBottomBorderStyle(QTextFrameFormat.BorderStyle.BorderStyle_Solid)
+            cfmt.setBottomBorderBrush(QBrush(QColor(C["border2"] if r == 0 else C["border"])))
             cell.setFormat(cfmt)
 
             tc = cell.firstCursorPosition()
@@ -461,7 +530,7 @@ def _style_table(table, base_px: int) -> None:
             ch = _px_format(base_px - 1)
             if r == 0:
                 ch.setFontWeight(QFont.Weight.Bold)
-                ch.setForeground(QColor(C["text2"]))
+                ch.setForeground(QColor(C["text3"]))
             else:
                 text = tc.selectedText().strip()
                 if c == prio_col and text in prio_colors:
@@ -477,6 +546,9 @@ def _style_table(table, base_px: int) -> None:
 # ---------------------------------------------------------------------------
 # HTML builders (Qt rich-text subset: tables + inline styles)
 # ---------------------------------------------------------------------------
+
+_BUBBLE_PAD_V = 10
+_BUBBLE_PAD = 15  # one-cell tables with this side padding are chat bubbles; RichTextView paints them round
 
 _PLACEHOLDER_PREFIXES = ("电脑发言人", "本地发言人", "发言人")
 
@@ -515,32 +587,36 @@ def build_transcript_html(record: MeetingRecord, my_name: str) -> tuple[str, dic
 
     avatars: dict[str, tuple[str, str, str]] = {}
     parts: list[str] = []
+    index = 0
     for speaker, segs in groups:
         name = record.resolved_speaker(speaker)
         fg, bg = colors.get(speaker, SELF_COLOR)
         letter = avatar_letter(name)
         key = f"s{ord(letter):x}-{fg[1:]}"
         avatars[key] = (letter, fg, bg)
+        if QColor(C["surface"]).lightness() < 100:
+            fg = QColor(fg).lighter(190).name()
         time_txt = format_timestamp(segs[0].start)
         if len(segs) > 1 or segs[0].end - segs[0].start >= 1:
             time_txt += f" – {format_timestamp(segs[-1].end)}"
         paras = "".join(
-            f"<p style='margin:{0 if i == 0 else 6}px 0 0 0; line-height:150%; color:{C['body']};'>"
-            f"{html.escape(s.text)}</p>"
+            f"<p style='margin:{0 if i == 0 else 6}px 0 0 0; line-height:155%; color:{C['body']};'>"
+            f"<a href='segment:{index+i}' style='color:{C['body']};text-decoration:none;'>{html.escape(s.text)}</a></p>"
             for i, s in enumerate(segs)
         )
+        index += len(segs)
         parts.append(
-            "<table width='100%' cellspacing='0' cellpadding='0' style='margin-bottom:16px;'><tr>"
-            f"<td width='38' valign='top'><img src='avatar:{key}' width='28' height='28'></td>"
+            "<table width='100%' cellspacing='0' cellpadding='0' style='margin-bottom:18px;'><tr>"
+            f"<td width='40' valign='top'><img src='avatar:{key}' width='28' height='28'></td>"
             "<td valign='top'>"
             f"<p style='margin:1px 0 3px 0;'><span style='color:{fg}; font-weight:700;'>{html.escape(name)}</span>"
-            f"<span style='color:{C['faint']}; font-size:11px;'>&nbsp;&nbsp;{time_txt}</span></p>"
+            f"<span style='color:{C['text3']}; font-size:12px;'>&nbsp;&nbsp;{time_txt}</span></p>"
             f"{paras}</td></tr></table>"
         )
     return "".join(parts), avatars
 
 
-ASSISTANT_AVATAR = {"bot": ("*", "#FFFFFF", C["ink"])}
+ASSISTANT_AVATAR = {"bot": ("*", "#FFFFFF", C["brand"])}
 
 
 def _inline_markdown(text: str) -> str:
@@ -561,7 +637,7 @@ def build_qa_html(items: list[dict[str, str]], streaming: bool = False) -> str:
                 "<table width='100%' cellspacing='0' cellpadding='0' style='margin:16px 0 4px 0;'><tr>"
                 "<td width='22%'></td><td align='right'>"
                 "<table cellspacing='0' cellpadding='0'><tr>"
-                f"<td bgcolor='{C['well']}' style='padding:9px 13px; color:{C['ink']};'>{body}</td>"
+                f"<td style='padding:{_BUBBLE_PAD_V}px {_BUBBLE_PAD}px; color:{C['brand_text']};'>{body}</td>"
                 "</tr></table></td></tr></table>"
             )
         else:
@@ -584,10 +660,10 @@ def build_qa_html(items: list[dict[str, str]], streaming: bool = False) -> str:
 # History list
 # ---------------------------------------------------------------------------
 
+# Only unusual rows are labelled; a finished meeting needs no badge.
 _STATUS_STYLE = {
-    "minutes": ("纪要", "green", "green_soft"),
-    "transcript": ("逐字稿", "amber", "amber_soft"),
-    "empty": ("空", "text3", "surface2"),
+    "transcript": ("未出纪要", "amber", "amber_soft"),
+    "empty": ("无内容", "text3", "well"),
 }
 
 
@@ -640,6 +716,56 @@ def history_status(record: MeetingRecord) -> str:
     return "empty"
 
 
+@dataclass(frozen=True)
+class HistoryEntry:
+    """Small in-memory list row, without voiceprints, version bodies or raw Q&A."""
+    meeting_id: str
+    created_at: str
+    title: str
+    group: str
+    meta: str
+    status: str
+    search: str
+
+
+def history_card(r):
+    group = history_group(r.created_at)
+    status = history_status(r)
+    meta = history_meta(r,group)
+    if status != "minutes" and group not in ("今天","昨天"):
+        meta = meta.split(" · ",1)[0]
+    return HistoryEntry(r.meeting_id,r.created_at,("可恢复 · " if r.draft else "")+r.title,
+                        group,meta,status,search_text(r))
+
+
+def history_entries(storage, cache, pending=None):
+    """Don't decode hundreds of unchanged JSON transcripts on every UI refresh."""
+    updated = {}
+    today = datetime.now().date()
+    storage.base_dir.mkdir(parents=True, exist_ok=True)
+    for directory in storage.base_dir.iterdir():
+        if not directory.is_dir() or directory.is_symlink():
+            continue
+        path = directory / "meeting.json"
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        key = (path, stat.st_mtime_ns, stat.st_size, today)
+        card = cache.get(key)
+        if not card:
+            r = storage.load_meeting(directory.name)
+            if not r:
+                continue
+            card=history_card(r)
+        updated[key]=card
+    cache.clear()
+    cache.update(updated)
+    rows = {card.meeting_id:card for card in updated.values()}
+    rows.update({mid:history_card(record) for mid,record in (pending or {}).items()})
+    return sorted(rows.values(), key=lambda c:(c.created_at,c.meeting_id),reverse=True)
+
+
 class HistoryDelegate(QStyledItemDelegate):
     """Paints history rows: group captions, and meeting cards with title / meta / status pill."""
 
@@ -648,8 +774,8 @@ class HistoryDelegate(QStyledItemDelegate):
         if kind == "header":
             return QSize(option.rect.width(), 30)
         if kind == "empty":
-            return QSize(option.rect.width(), 72)
-        return QSize(option.rect.width(), 60)
+            return QSize(option.rect.width(), 90)
+        return QSize(option.rect.width(), 58)
 
     def paint(self, p: QPainter, option, index) -> None:
         p.save()
@@ -696,7 +822,7 @@ class HistoryDelegate(QStyledItemDelegate):
         title_font.setPixelSize(13)
         title_font.setBold(selected)
         p.setFont(title_font)
-        p.setPen(QColor(C["ink"]))
+        p.setPen(QColor(C["ink"] if option.state & QStyle.StateFlag.State_Enabled else C["text3"]))
         title = QFontMetrics(title_font).elidedText(text, Qt.TextElideMode.ElideRight, int(width))
         p.drawText(QRectF(left, card.top() + 8, width, 20), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), title)
 
@@ -720,3 +846,63 @@ class HistoryDelegate(QStyledItemDelegate):
         meta = fm.elidedText(index.data(ROLE_META) or "", Qt.TextElideMode.ElideRight, int(width - pill_space))
         p.drawText(QRectF(left, card.top() + 32, width - pill_space, 17), int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter), meta)
         p.restore()
+
+
+class TaskDelegate(QStyledItemDelegate):
+    """Keep native keyboard checks and give the title, owner and deadline distinct roles."""
+    def sizeHint(self,option,index):
+        return QSize(225,68)
+
+    def paint(self,p,option,index):
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(option.rect).adjusted(1,1,-1,-1)
+        checked = index.data(Qt.CheckStateRole) == Qt.Checked.value
+        selected = bool(option.state & QStyle.State_Selected)
+        hover = bool(option.state & QStyle.State_MouseOver)
+        task = index.data(Qt.UserRole) or {}
+        bg = "brand_soft" if selected else ("well" if hover else "surface2")
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(C[bg]))
+        p.drawRoundedRect(rect,9,9)
+        box = QRectF(rect.left()+12,rect.center().y()-8,16,16)
+        p.setBrush(QColor(C["brand"] if checked else C["surface"]))
+        p.setPen(QColor(C["brand"] if checked else C["text3"]))
+        p.drawRoundedRect(box,4,4)
+        if checked:
+            p.drawPixmap(box.toRect(),icons.pixmap("check","#FFFFFF",16))
+        left = box.right()+11
+        width = max(0,int(rect.right()-left-12))
+        title = QFont(FONT_FAMILY)
+        title.setPixelSize(14)
+        title.setBold(not checked)
+        title.setStrikeOut(checked)
+        p.setFont(title)
+        p.setPen(QColor(C["text3" if checked else "ink"]))
+        text = QFontMetrics(title).elidedText(task.get("text",""),Qt.ElideRight,width)
+        p.drawText(QRectF(left,rect.top()+9,width,22),Qt.AlignVCenter|Qt.AlignLeft,text)
+        sub=QFont(FONT_FAMILY)
+        sub.setPixelSize(12)
+        p.setFont(sub)
+        p.setPen(QColor(C["text2"]))
+        label = (task.get("owner") or "待认领")+"   ·   "+(task.get("due") or "时间待定")
+        if checked:
+            label+="   ·   已完成"
+        tag = format_timestamp(task["time"]) if task.get("time") is not None else ""
+        room = QFontMetrics(sub).horizontalAdvance(tag)+14 if tag else 0
+        p.drawText(QRectF(left,rect.top()+33,width-room,22),Qt.AlignVCenter|Qt.AlignLeft,
+                   QFontMetrics(sub).elidedText(label,Qt.ElideRight,max(0,width-room)))
+        if tag:
+            p.setPen(QColor(C["brand_text"]))
+            p.drawText(QRectF(left,rect.top()+33,width,22),Qt.AlignVCenter|Qt.AlignRight,tag)
+        p.restore()
+
+    def editorEvent(self,event,model,option,index):
+        if event.type() in (QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.MouseButtonRelease):
+            if event.button()==Qt.LeftButton and 0<=event.position().x()-option.rect.left()<=37:
+                if event.type()==QEvent.MouseButtonRelease:
+                    state=Qt.Unchecked if index.data(Qt.CheckStateRole)==Qt.Checked.value else Qt.Checked
+                    model.setData(index,state.value,Qt.CheckStateRole)
+                return True
+            return False
+        return super().editorEvent(event,model,option,index)

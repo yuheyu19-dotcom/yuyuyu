@@ -56,6 +56,12 @@ _PATHS: dict[str, str] = {
     "file_plus": _FILE + '<path d="M12 11.2v6"/><path d="M9 14.2h6"/>',
     "hash": '<path d="M9.5 4L7.5 20"/><path d="M16.5 4l-2 16"/><path d="M4.5 9h15.5"/><path d="M4 15h15.5"/>',
     "message": '<path d="M20.5 14.5a2.2 2.2 0 0 1-2.2 2.2H9l-4.5 3.8V5.7a2.2 2.2 0 0 1 2.2-2.2h11.6a2.2 2.2 0 0 1 2.2 2.2z"/><path d="M8.5 9h7"/><path d="M8.5 12.5h4.5"/>',
+    "home": '<path d="M4 11l8-7 8 7"/><path d="M6 9.5V19a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V9.5"/>',
+    "alert": '<path d="M12 4L2.8 19.5h18.4z"/><path d="M12 10v4.5"/><path d="M12 17.2v.1"/>',
+    "info": '<circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><path d="M12 8v.1"/>',
+    "check_circle": '<circle cx="12" cy="12" r="8.5"/><path d="M8.3 12.3l2.6 2.6 4.8-5.2"/>',
+    "shield": '<path d="M12 3.2l7.5 2.6v5.4c0 4.7-3 8-7.5 9.6-4.5-1.6-7.5-4.9-7.5-9.6V5.8z"/><path d="M8.8 12l2.3 2.3 4.2-4.6"/>',
+    "arrow_down": '<path d="M12 4.5v15"/><path d="M6 13.5l6 6 6-6"/>',
     "window": '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="M3.5 9h17"/>',
     "power": '<path d="M12 3.5v8"/><path d="M7 6.3a7.5 7.5 0 1 0 10 0"/>',
 }
@@ -137,6 +143,7 @@ def write_qss_assets(folder: Path, colors: dict[str, str]) -> dict[str, str]:
     specs = {
         "check": ("check", "#FFFFFF", 2.6),
         "chevron_down": ("chevron_down", colors["text2"], 2.0),
+        "chevron_down_white": ("chevron_down", "#FFFFFF", 2.0),
         "chevron_down_off": ("chevron_down", colors["faint"], 2.0),
         "chevron_up": ("chevron_up", colors["text2"], 2.0),
         "chevron_up_off": ("chevron_up", colors["faint"], 2.0),

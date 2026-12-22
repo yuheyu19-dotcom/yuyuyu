@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from app.storage import atomic_text
+
 
 DEFAULT_REPLACEMENTS: dict[str, str] = {
     "会议既要": "会议纪要",
@@ -49,7 +51,7 @@ class Glossary:
             "terms": self.terms,
             "replacements": self.replacements,
         }
-        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_text(p,json.dumps(payload, ensure_ascii=False, indent=2))
 
     def apply_to_text(self, text: str) -> str:
         """Apply explicit typo replacement rules (longest key first) to recognized text."""

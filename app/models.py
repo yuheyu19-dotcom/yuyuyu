@@ -68,6 +68,11 @@ class MeetingRecord:
     template_id: str = "standard"
     llm_model_used: str = ""
     notes: str = ""
+    markers: list[float] = field(default_factory=list)
+    tasks: list[dict] = field(default_factory=list)
+    versions: list[dict] = field(default_factory=list)
+    draft: bool = False
+    tasks_initialized: bool = False
 
     def resolved_speaker(self, raw_speaker: str) -> str:
         """Return renamed speaker alias if set, otherwise raw speaker name."""
@@ -112,6 +117,11 @@ class MeetingRecord:
             "template_id": self.template_id,
             "llm_model_used": self.llm_model_used,
             "notes": self.notes,
+            "markers": self.markers,
+            "tasks": self.tasks,
+            "versions": self.versions,
+            "draft": self.draft,
+            "tasks_initialized": self.tasks_initialized,
         }
 
     @classmethod
@@ -145,6 +155,11 @@ class MeetingRecord:
             template_id=str(data.get("template_id", "standard")),
             llm_model_used=str(data.get("llm_model_used", "")),
             notes=str(data.get("notes", "")),
+            markers=[float(x) for x in data.get("markers", []) if isinstance(x, (int, float)) and 0 <= x < 1e9],
+            tasks=[t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("text")],
+            versions=[v for v in data.get("versions", []) if isinstance(v, dict) and "md" in v][-10:],
+            draft=bool(data.get("draft", False)),
+            tasks_initialized=bool(data.get("tasks_initialized", False)),
         )
 
 
