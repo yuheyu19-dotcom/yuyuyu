@@ -73,6 +73,19 @@ class MeetingRecord:
     versions: list[dict] = field(default_factory=list)
     draft: bool = False
     tasks_initialized: bool = False
+    # Research roles use stable speaker keys, never display names or voiceprints.
+    project: str = ""
+    advisors: list[str] = field(default_factory=list)
+
+    @property
+    def is_research(self) -> bool:
+        return self.template_id == "research"
+
+    def advisor_keys(self) -> list[str]:
+        return [key for key in self.unique_speakers() if key in self.advisors] if self.is_research else []
+
+    def advisor_names(self) -> list[str]:
+        return [self.resolved_speaker(key) for key in self.advisor_keys()]
 
     def resolved_speaker(self, raw_speaker: str) -> str:
         """Return renamed speaker alias if set, otherwise raw speaker name."""
@@ -87,11 +100,13 @@ class MeetingRecord:
                 seen.append(seg.speaker)
         return seen
 
-    def format_transcript_text(self, include_timestamps: bool = True) -> str:
+    def format_transcript_text(self, include_timestamps: bool = True, *, include_roles: bool = False) -> str:
         """Render full speaker-labeled transcript text."""
         lines: list[str] = []
         for seg in self.segments:
             speaker = self.resolved_speaker(seg.speaker)
+            if include_roles and self.is_research and seg.speaker in self.advisors:
+                speaker += "（导师）"
             if include_timestamps:
                 ts = f"{format_timestamp(seg.start)} - {format_timestamp(seg.end)}"
                 lines.append(f"[{ts}] {speaker}：{seg.text}")
@@ -122,6 +137,8 @@ class MeetingRecord:
             "versions": self.versions,
             "draft": self.draft,
             "tasks_initialized": self.tasks_initialized,
+            "project": self.project,
+            "advisors": list(self.advisors),
         }
 
     @classmethod
@@ -160,6 +177,9 @@ class MeetingRecord:
             versions=[v for v in data.get("versions", []) if isinstance(v, dict) and "md" in v][-10:],
             draft=bool(data.get("draft", False)),
             tasks_initialized=bool(data.get("tasks_initialized", False)),
+            project=str(data.get("project") or "").strip(),
+            advisors=[s for s in data["advisors"] if isinstance(s,str) and s]
+            if isinstance(data.get("advisors"), list) else [],
         )
 
 

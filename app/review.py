@@ -167,6 +167,7 @@ def search_text(record):
     return "\n".join(
         (
             record.title,
+            "科研组会 " + record.project + " " + " ".join(record.advisor_names()) if record.is_research else "",
             record.minutes_markdown,
             record.format_transcript_text(False),
             task_markdown(record) if record.tasks else "",
@@ -201,13 +202,15 @@ def ranked_turns(record, query):
 def evidence(record, query, budget, source_id=None):
     """Rank the full meeting, preserve context and include the closing decision."""
     if source_id is None:
-        full = record.format_transcript_text()
+        full = record.format_transcript_text(include_roles=True)
         if len(full) <= budget:
             return full
     lines = []
     seen = set()
     for seg in record.segments:
         speaker = record.resolved_speaker(seg.speaker)
+        if record.is_research and seg.speaker in record.advisors:
+            speaker += "（导师）"
         key = (speaker, seg.text)
         if key in seen and len(seg.text) > 16:
             continue

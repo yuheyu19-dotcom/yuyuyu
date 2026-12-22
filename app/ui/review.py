@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import review
+from app import review, research
 from app.config import is_loopback_url
 from app.models import MeetingRecord, format_timestamp
 from app.summarizer import LocalSummarizer
@@ -143,7 +143,7 @@ class Library(AppDialog):
         v.addWidget(self.mode)
         self.filter_box = QLineEdit()
         self.filter_box.setClearButtonEnabled(True)
-        self.filter_box.setPlaceholderText("筛选标题、日期或负责人")
+        self.filter_box.setPlaceholderText("筛选课题、标题、日期或负责人")
         self.filter_box.textChanged.connect(self.filter_list)
         v.addWidget(self.filter_box)
         self.lst = QListWidget()
@@ -189,6 +189,8 @@ class Library(AppDialog):
             rows = [t for t in r.tasks if not t.get("done")] if index else [None]
             for t in rows:
                 label = f"{r.created_at[:10]}  ·  {r.title}"
+                if r.is_research:
+                    label += "  ·  " + (r.project or "科研组会")
                 if t:
                     label = (
                         f"{t['text']}  ·  {t.get('owner') or '待认领'}  ·  {t.get('due') or '时间待定'}    |    "
@@ -221,7 +223,7 @@ class Library(AppDialog):
         if not local(self.host.config) and not confirm(
             self,
             "发送会议节选？",
-            f"问题、标题、纪要和所选 {len(rows)} 场会议的发言节选将发送给 {endpoint(self.host.config)}。",
+            f"问题、标题、纪要和所选 {len(rows)} 场会议的发言节选（含已标注的导师身份）将发送给 {endpoint(self.host.config)}。",
             ok="发送",
         ):
             return
@@ -369,13 +371,14 @@ class ReviewActions:
             cfg.llm_provider,
             cfg.active_llm_url,
             cfg.active_llm_model,
+            (record.project, tuple(record.advisor_keys())) if record.is_research else (),
         )
         if key in self._approved_meetings:
             return True
         if not confirm(
             self,
             "允许发送这场会议的文字？",
-            f"「{record.title[:80]}」的标题、逐字稿、纪要、热词及问答可能发送给 "
+            f"「{record.title[:80]}」的标题、逐字稿、纪要、课题与导师标记、热词及问答可能发送给 "
             f"{endpoint(cfg)} 的 {cfg.active_llm_model}。录音留在本机处理。\n\n"
             "允许后，本次运行中使用该模型生成、润色和追问这场会议时不再提示。",
             ok="允许本场",
@@ -405,7 +408,7 @@ class ReviewActions:
         if self._busy_record or self.recorder.is_recording:
             return
         self._leave_editor()
-        r = review.demo_meeting()
+        r = research.demo() if self.home.research.isChecked() else review.demo_meeting()
         r.meeting_id, _ = self._allocate_record(r.title)
         review.merge_tasks(r)
         self._persist(r)
@@ -460,7 +463,8 @@ class ReviewActions:
             if not self._draft:
                 mid, _, name = self.storage.create_meeting_folder(title)
                 self._draft = MeetingRecord(
-                    mid, name, created_at=self._started_at, source_mode=self.home.mode(), draft=True
+                    mid, name, created_at=self._started_at, source_mode=self.home.mode(), draft=True,
+                    **(self._capture_profile or self._session_fields())
                 )
             r = self._draft
             r.title = title or r.title
@@ -534,6 +538,9 @@ class ReviewActions:
         s = r.segments[idx]
         if not s.start - 1 <= when <= s.end + 1:
             self.toast.notify("该时间没有对应发言，已定位到最近一段", kind="info")
+        self._jump_index(idx)
+
+    def _jump_index(self, idx):
         view = self.transcript_view
         block = view.document().begin()
         while block.isValid():
@@ -594,6 +601,8 @@ class ReviewActions:
                 replace(parts[0], text=text[pos:].strip(), start=t),
             ]
         r.segments[idx : idx + 1] = parts
+        if r.is_research:
+            r.advisors = r.advisor_keys()
         self._persist(r)
         self._render_transcript(r)
         self._reload_history(r.meeting_id)
@@ -618,10 +627,15 @@ class ReviewActions:
             pick.addItem(f"{v.get('time', '')}    ·    第 {len(versions) - i} 版")
         view.setPlainText(versions[0]["md"])
         pick.currentIndexChanged.connect(lambda i: view.setPlainText(versions[i]["md"]))
-        if form(self, "历史版本 · 仅恢复纪要", [("保存时间", pick), ("内容", view)], "恢复此版"):
+        if form(self, "历史版本 · 恢复纪要与对应组会设置", [("保存时间", pick), ("内容", view)], "恢复此版"):
             old = versions[pick.currentIndex()]
             r.minutes_markdown, r.llm_model_used = old["md"], old.get("model", "")
+            if "template_id" in old:
+                r.template_id = old["template_id"]
+                r.project = old.get("project", "")
+                r.advisors = list(old.get("advisors", []))
             self._persist(r)
+            self._render_transcript(r)
             self._render_minutes(r)
             self._update_meta(r)
             self._reload_history(r.meeting_id)
@@ -734,9 +748,9 @@ class ReviewActions:
         review.merge_tasks(self.current_record)
         self._save_tasks()
 
-    def _task_form(self, i):
+    def _task_form(self, i, prefill=None):
         r = self.current_record
-        task = r.tasks[i] if i >= 0 else {}
+        task = r.tasks[i] if i >= 0 else dict(prefill or {})
         edits = [QLineEdit(task.get(k, "")) for k in ("text", "owner", "due")]
         stamp = QLineEdit(format_timestamp(task["time"]) if task.get("time") is not None else "")
         stamp.setPlaceholderText("可选，填 00:39 或 01:02:03")
@@ -761,7 +775,7 @@ class ReviewActions:
             r.tasks_initialized = True
             self._save_tasks()
             self.task_list.setCurrentRow(i if i >= 0 else len(r.tasks) - 1)
-            return
+            return True
 
     def _task_source(self):
         i = self.task_list.currentRow()

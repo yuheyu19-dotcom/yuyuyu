@@ -540,3 +540,238 @@ class WindowTests(unittest.TestCase):
         self.w._task_form(-1)
         self.assertEqual(seen, ["", "确认对照组"])
         self.assertEqual(self.r.tasks[-1]["time"], 39)
+
+    def _lab(self):
+        self.w._prepare_new_session()
+        self.w.home.research.click()
+        self.w.home.demo.click()
+        self.w.toast.hide()
+        self.app.processEvents()
+        return self.w.current_record
+
+    def test_group_home_sample_search_and_back(self):
+        w = self.w
+        group = self._lab()
+        self.assertEqual(group.template_id, "research")
+        self.assertTrue(w.right_tabs.isTabVisible(3))
+        self.assertEqual(w.qa_chips[0].text(), "导师意见")
+        self.assertIn("· 导师", w.transcript_view.toPlainText())
+        self.assertGreaterEqual(w.home.project.findText(group.project), 0)
+        w.search_edit.setText(group.project)
+        self.assertFalse(w.history_list.currentItem().isHidden())
+        w.search_edit.clear()
+        w._open_meeting(self.r.meeting_id)
+        self.assertFalse(w.current_record.is_research)
+        self.assertFalse(w.right_tabs.isTabVisible(3))
+        self.assertEqual(w.qa_chips[0].text(), "待办和负责人")
+        w._prepare_new_session()
+        w.home.normal.click()
+        self.assertTrue(w.home.project_row.isHidden())
+        self.assertEqual(w._session_fields(), {"template_id": "standard"})
+
+    def test_group_import_and_checkpoint(self):
+        w = self.w
+        w._prepare_new_session()
+        w.home.research.click()
+        w.home.project.setEditText("测试项目 A")
+        f = self.root / "研究一.wav"
+        f.write_bytes(b"fake")
+        with (
+            patch.object(w, "_ensure_models_before_transcribe", return_value=True),
+            patch.object(w, "_launch_transcribe_worker") as launch,
+        ):
+            w._import_audio_file(f)
+        r = launch.call_args.kwargs["record"]
+        self.assertTrue(r.is_research)
+        self.assertEqual(self.w.storage.load_meeting(r.meeting_id).project, "测试项目 A")
+        self.assertEqual(r.source_mode, "import")
+        w.home.project.setEditText("中断前的课题")
+        mid = self._recording()
+        draft = w.storage.load_meeting(mid)
+        self.assertTrue(draft.is_research)
+        self.assertEqual(draft.project, "中断前的课题")
+        w.recorder.stop.return_value = RecordingResult("", "", "", 41.2, "dual")
+        with patch.object(w, "_launch_transcribe_worker"):
+            w._stop_recording_and_process()
+        self.assertTrue(w.current_record.is_research)
+        self.assertEqual(w.current_record.project, "中断前的课题")
+
+    def test_group_source_filter_real_click_and_task(self):
+        w = self.w
+        r = self._lab()
+        w.right_tabs.setCurrentIndex(3)
+        self.app.processEvents()
+        self.assertEqual(w.quotes.count(), 3)
+        w.quote_search.setText("图 3")
+        self.assertEqual(w.quotes.count(), 1)
+        rect = w.quotes.visualItemRect(w.quotes.item(0))
+        QTest.mouseClick(w.quotes.viewport(), Qt.LeftButton, pos=rect.center())
+        sel = w.transcript_view.extraSelections()
+        self.assertIn("样本数量", sel[0].cursor.selectedText())
+
+        def choose(parent, title, rows):
+            self.assertEqual(rows[3][1].text(), "01:00")
+            self.assertIn("图 3", rows[0][1].text())
+            self.assertNotEqual(rows[1][1].text(), "王老师")
+            rows[1][1].setText("我")
+            rows[2][1].setText("周四")
+            return True
+
+        with patch("app.ui.review.form", side_effect=choose):
+            w.quote_task.click()
+        self.assertEqual(w.right_tabs.currentIndex(), 2)
+        self.assertEqual(w.storage.load_meeting(r.meeting_id).tasks[-1]["time"], 60)
+        w.right_tabs.setCurrentIndex(3)
+        w.quote_task.click()
+        self.assertEqual(len(r.tasks), 3)
+        self.assertEqual(w.task_list.currentRow(), 2)
+        w.right_tabs.setCurrentIndex(3)
+        w.quote_search.clear()
+        w.quote_mode.setCurrentIndex(1)
+        self.assertEqual(w.quotes.count(), 2)
+        w.quote_mode.setCurrentIndex(2)
+        self.assertEqual(w.quotes.count(), 8)
+
+    def test_group_settings_change_advisor_restore_and_cancel(self):
+        from PySide6.QtCore import QTimer
+
+        w = self.w
+        r = self._lab()
+        original = r.minutes_markdown
+        before = r.tasks.copy()
+
+        def apply():
+            d = self.app.activeModalWidget()
+            if not d:
+                return
+            d.project.setText("新课题")
+            for i in range(d.speakers.count()):
+                item = d.speakers.item(i)
+                item.setCheckState(Qt.Checked if item.data(Qt.UserRole) == "小林" else Qt.Unchecked)
+            d.ok.click()
+
+        QTimer.singleShot(45, apply)
+        w.research_btn.click()
+        self.assertEqual(r.project, "新课题")
+        self.assertEqual(r.advisors, ["小林"])
+        self.assertEqual(r.tasks, before)
+        self.assertIn("0.84", r.minutes_markdown.split("## 2.")[1].split("## 3.")[0])
+        self.assertEqual(w.storage.load_meeting(r.meeting_id).advisors, ["小林"])
+        QTimer.singleShot(45, lambda: self.app.activeModalWidget().reject())
+        w.research_btn.click()
+        self.assertEqual(r.project, "新课题")
+        with patch("app.ui.review.form", return_value=True):
+            w._version()
+        self.assertEqual(r.minutes_markdown, original)
+        self.assertEqual(r.advisors, ["王老师"])
+        self.assertEqual(r.project, "低照度图像增强")
+
+    def test_convert_existing_meeting_local_no_model_and_restore(self):
+        from PySide6.QtCore import QTimer
+
+        w = self.w
+        original = self.r.minutes_markdown
+
+        def choose():
+            d = self.app.activeModalWidget()
+            d.action.setCurrentIndex(d.action.findData("local"))
+            d.project.setText("从历史转换")
+            d.speakers.item(0).setCheckState(Qt.Checked)
+            d.ok.click()
+
+        with patch.object(w, "_verify_llm_ready") as check:
+            QTimer.singleShot(45, choose)
+            w._template_acts["research"].trigger()
+            check.assert_not_called()
+        self.assertTrue(self.r.is_research)
+        self.assertEqual(self.r.project, "从历史转换")
+        self.assertIn("导师意见", self.r.minutes_markdown)
+        self.assertFalse(w.home.research.isChecked())
+        self.assertEqual(self.r.versions[-1]["md"], original)
+        with patch("app.ui.review.form", return_value=True):
+            w._version()
+        self.assertFalse(self.r.is_research)
+        self.assertFalse(w.right_tabs.isTabVisible(3))
+
+    def test_group_model_failure_and_declined_consent_do_not_change_old_minutes(self):
+        from dataclasses import replace
+
+        w = self.w
+        w.config.llm_provider = "openai_compatible"
+        original = self.r.to_dict()
+        proposed = replace(self.r, template_id="research", project="待确认", advisors=["王老师"])
+        with (
+            patch("app.ui.review.confirm", return_value=False),
+            patch.object(w, "_verify_llm_ready", return_value=(True, "")),
+            patch("app.ui.main_window._SummarizeWorker") as make,
+        ):
+            w._start_summarize(self.r, profile=proposed)
+            make.assert_not_called()
+        self.assertEqual(self.r.to_dict(), original)
+        w._on_summary_failed(self.r, "取消")
+        self.assertEqual(self.r.to_dict(), original)
+        with patch("app.ui.review.confirm", return_value=True) as ask:
+            w._allow_meeting_text(self.r)
+            w._allow_meeting_text(proposed)
+            self.assertEqual(ask.call_count, 2)
+
+    def test_group_model_report_shows_after_worker_and_no_default_leak(self):
+        from dataclasses import replace
+
+        w = self.w
+        new = replace(self.r, template_id="research", project="组会", advisors=["王老师"])
+        with (
+            patch.object(w, "_verify_llm_ready", return_value=(True, "")),
+            patch.object(LocalSummarizer, "_stream_messages", return_value="[]"),
+        ):
+            w._start_summarize(self.r, profile=new)
+            deadline = time.monotonic() + 8
+            while w._is_processing() and time.monotonic() < deadline:
+                QTest.qWait(20)
+        self.assertFalse(w._is_processing())
+        self.assertEqual(w.current_record.project, "组会")
+        self.assertTrue(w.research_btn.isVisible())
+        self.assertTrue(w.right_tabs.isTabVisible(3))
+        self.assertIn("导师意见", w.minutes_preview.toPlainText())
+        self.assertEqual(w._session_fields()["template_id"], "standard")
+
+    def test_group_qa_needs_mentor_and_model_offline_fallback(self):
+        w = self.w
+        r = self._lab()
+        r.advisors = []
+        r.minutes_markdown = ""
+        w._render_transcript(r)
+        with patch.object(w, "_verify_llm_ready", return_value=(False, "未连接")) as check:
+            w.qa_chips[0].click()
+            check.assert_not_called()
+            w._start_summarize(r, True)
+            self.assertIn("尚未指定导师", r.minutes_markdown)
+        self.assertEqual(w.research_btn.text(), "指定导师")
+        w.right_tabs.setCurrentIndex(3)
+        self.assertEqual(w.quotes.count(), 0)
+        self.assertTrue(w.choose_advisor.isVisible())
+        self.assertFalse(w.quote_task.isEnabled())
+
+    def test_prior_group_action_opens_only_matching_topic(self):
+        from PySide6.QtCore import QTimer
+        from app import research as lab
+
+        w = self.w
+        current = self._lab()
+        old = lab.demo()
+        old.meeting_id = "prev"
+        old.created_at = "2025-09-10 15:00:00"
+        w.storage.save_meeting(old)
+        other = lab.demo()
+        other.meeting_id = "nonmatch"
+        other.created_at = "2025-09-11 15:00:00"
+        other.project = "其他课题"
+        w.storage.save_meeting(other)
+        w.right_tabs.setCurrentIndex(3)
+        with patch.object(LocalSummarizer, "_stream_messages") as model:
+            QTimer.singleShot(50, lambda: self.app.activeModalWidget().accept())
+            w.prior_btn.click()
+            self.assertEqual(w.current_record.meeting_id, old.meeting_id)
+            self.assertEqual(w.right_tabs.currentIndex(), 2)
+            model.assert_not_called()
+        self.assertNotEqual(current.meeting_id, w.current_record.meeting_id)

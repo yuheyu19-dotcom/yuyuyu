@@ -14,6 +14,7 @@ from typing import Callable
 
 import httpx
 
+from app import research
 from app.review import check_generated, evidence, sources
 from app.config import AppConfig, is_loopback_url
 from app.glossary import Glossary
@@ -126,6 +127,7 @@ SUMMARY_TEMPLATES: dict[str, SummaryTemplate] = {
             "{transcript}"
         ),
     ),
+    research.ID: research.TEMPLATE,
     "executive_brief": SummaryTemplate(
         id="executive_brief",
         name="精简群发版 / 领导汇报",
@@ -427,7 +429,11 @@ class LocalSummarizer:
         if not record.segments:
             raise ValueError("当前没有可总结的会议转写文本，请先录音或导入音频转写。")
 
-        tpl = get_template(template_id or self.config.summary_template_id)
+        tpl = get_template(template_id or (research.ID if record.is_research else self.config.summary_template_id))
+        if tpl.id == research.ID:
+            return research.generate(
+                record, self._stream_messages, self._load_glossary_block(), status_cb, cancel_event
+            )
         transcript = record.format_transcript_text(include_timestamps=True)
         speakers_list = [record.resolved_speaker(s) for s in record.unique_speakers()]
         speakers_str = "、".join(speakers_list) if speakers_list else "未标注"
@@ -539,7 +545,7 @@ class LocalSummarizer:
         )
         return self._grounded(record,
             messages=[
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": system_prompt + research.advisor_context(record)},
                 {"role": "user", "content": user_prompt + sources(record)},
             ],
             token_cb=token_cb,
@@ -584,7 +590,7 @@ class LocalSummarizer:
             f"{transcript}"
         )
 
-        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt + research.advisor_context(record)}]
         if history:
             # Keep last 6 turns (12 messages) for clean multi-turn context
             for item in history[-12:]:
@@ -594,11 +600,12 @@ class LocalSummarizer:
                     messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": q + "\n请引用发言起始时间 [MM:SS] 或 [HH:MM:SS]，以原话为准。不要推算日历日期，保留「周五前」一类相对时间原文。"})
 
-        return self._grounded(record,
+        answer = self._grounded(record,
             messages=messages,
             token_cb=token_cb,
             cancel_event=cancel_event,
         )
+        return research.normalize_citations(answer, record) if record.is_research else answer
 
     def _split_transcript_chunks(self, text: str, max_chars: int) -> list[str]:
         lines = text.splitlines()
@@ -735,6 +742,8 @@ class LocalSummarizer:
 
 def build_offline_basic_minutes(record: MeetingRecord) -> str:
     """Zero-LLM structured outline fallback when neither Ollama nor Cloud API is configured."""
+    if record.is_research:
+        return research.report(record)
     speakers = [record.resolved_speaker(s) for s in record.unique_speakers()]
     speaker_counts: dict[str, int] = {}
     speaker_samples: dict[str, list[str]] = {}

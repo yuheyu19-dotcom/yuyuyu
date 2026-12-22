@@ -72,6 +72,10 @@ class MeetingStorage:
                         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         "md": previous.minutes_markdown,
                         "model": previous.llm_model_used,
+                        "template_id": previous.template_id,
+                        "project": previous.project,
+                        "advisors": previous.advisors,
+
                     }
                 ]
             )[-10:]

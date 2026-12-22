@@ -96,6 +96,20 @@ QWidget#Page, QWidget#PageScroll, QScrollArea#PageScroll { background: transpare
 QFrame#Divider { background: @border; border: none; min-height: 1px; max-height: 1px; }
 QFrame#VDivider { background: @border; border: none; min-width: 1px; max-width: 1px; }
 QFrame#Card { background: @surface; border: 1px solid @border; border-radius: 12px; }
+QFrame#SessionToggle { background: @surface2; border: 1px solid @border; border-radius: 12px; }
+QPushButton#SessionChoice {
+    background: transparent; border: none; color: @text2; padding: 5px 14px; min-height: 20px; border-radius: 8px;
+}
+QPushButton#SessionChoice:hover { color: @brand_text; background: @brand_soft; }
+QPushButton#SessionChoice:checked { background: @brand; color: #FFFFFF; font-weight: 700; }
+QPushButton#ResearchProfile {
+    color: @brand_text; background: @brand_soft; border: 1px solid @brand_line; padding: 5px 11px;
+}
+QPushButton#ResearchProfile:hover { border-color: @brand; }
+QPushButton#ResearchProfile:disabled { color: @faint; background: @surface2; }
+QLabel#ResearchTitle { color: @ink; font-size: 17px; font-weight: 700; }
+QLabel#ResearchNote { color: @text2; font-size: 12px; }
+QLabel#ResearchHead { color: @brand_text; font-size: 14px; font-weight: 700; }
 QFrame#StartCard { background: @surface; border: 1px solid @border2; border-radius: 16px; }
 QFrame#Dock { background: @surface; border: 1px solid @border2; border-radius: 16px; }
 QFrame#Banner { background: @brand_soft; border: 1px solid @brand_line; border-radius: 10px; }
@@ -324,7 +338,7 @@ QTabWidget::tab-bar { left: 18px; }
 QTabBar { background: transparent; }
 QTabBar::tab {
     background: transparent; color: @text3; border: none; border-bottom: 2px solid transparent;
-    padding: 13px 1px 11px 1px; margin-right: 24px; font-size: 13px; font-weight: 700;
+    padding: 13px 1px 11px 1px; margin-right: 15px; font-size: 13px; font-weight: 700;
 }
 QTabBar::tab:hover { color: @text2; }
 QTabBar::tab:selected { color: @brand_text; border-bottom: 2px solid @brand; }

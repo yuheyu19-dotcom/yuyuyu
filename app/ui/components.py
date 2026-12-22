@@ -590,6 +590,8 @@ def build_transcript_html(record: MeetingRecord, my_name: str) -> tuple[str, dic
     index = 0
     for speaker, segs in groups:
         name = record.resolved_speaker(speaker)
+        if record.is_research and speaker in record.advisors:
+            name += " · 导师"
         fg, bg = colors.get(speaker, SELF_COLOR)
         letter = avatar_letter(name)
         key = f"s{ord(letter):x}-{fg[1:]}"
@@ -700,6 +702,8 @@ def history_meta(record: MeetingRecord, group: str) -> str:
     else:
         when = f"{dt.month}月{dt.day}日 {dt.strftime('%H:%M')}"
     parts = [when]
+    if record.is_research:
+        parts.insert(0, "组会")
     if record.duration_seconds > 0:
         parts.append(format_timestamp(record.duration_seconds))
     n_spk = len(record.unique_speakers())
@@ -726,6 +730,7 @@ class HistoryEntry:
     meta: str
     status: str
     search: str
+    project: str = ""
 
 
 def history_card(r):
@@ -735,7 +740,7 @@ def history_card(r):
     if status != "minutes" and group not in ("今天","昨天"):
         meta = meta.split(" · ",1)[0]
     return HistoryEntry(r.meeting_id,r.created_at,("可恢复 · " if r.draft else "")+r.title,
-                        group,meta,status,search_text(r))
+                        group,meta,status,search_text(r),r.project if r.is_research else "")
 
 
 def history_entries(storage, cache, pending=None):

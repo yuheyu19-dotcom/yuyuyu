@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QButtonGroup,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -103,11 +104,30 @@ class HomePage(QScrollArea):
 
         self.hero = QLabel()
         self.hero.setObjectName("Hero")
-        sub = QLabel("说话的同时出文字，结束后自动整理成纪要")
-        sub.setObjectName("HeroSub")
-        v.addWidget(self.hero)
+        self.sub = QLabel("说话的同时出文字，结束后自动整理成纪要")
+        self.sub.setObjectName("HeroSub")
+        top = QHBoxLayout()
+        top.addWidget(self.hero, 1)
+        toggle = QFrame()
+        toggle.setObjectName("SessionToggle")
+        bar = QHBoxLayout(toggle)
+        bar.setContentsMargins(4, 4, 4, 4)
+        bar.setSpacing(2)
+        self.session_type = QButtonGroup(self)
+        self.normal = QPushButton("常规会议")
+        self.research = QPushButton("科研组会")
+        for choice in (self.normal, self.research):
+            choice.setCheckable(True)
+            choice.setObjectName("SessionChoice")
+            choice.setCursor(Qt.PointingHandCursor)
+            self.session_type.addButton(choice)
+            bar.addWidget(choice)
+        self.normal.setChecked(True)
+        self.research.setToolTip("适用于录音、导入文件和示例会议。转写后可指定本场导师。")
+        top.addWidget(toggle)
+        v.addLayout(top)
         v.addSpacing(6)
-        v.addWidget(sub)
+        v.addWidget(self.sub)
         v.addSpacing(24)
 
         # Start card
@@ -121,6 +141,23 @@ class HomePage(QScrollArea):
         self.title_edit.setPlaceholderText("这场会议叫什么？（可不填）")
         self.title_edit.returnPressed.connect(self.start_requested)
         cv.addWidget(self.title_edit)
+        self.project_row = QWidget()
+        project_line = QHBoxLayout(self.project_row)
+        project_line.setContentsMargins(0, 10, 0, 0)
+        project_line.setSpacing(12)
+        label = QLabel("课题")
+        label.setObjectName("DialogBody")
+        project_line.addWidget(label)
+        self.project = QComboBox()
+        self.project.setEditable(True)
+        self.project.setInsertPolicy(QComboBox.NoInsert)
+        self.project.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.project.setAccessibleName("科研课题")
+        self.project.lineEdit().setMaxLength(80)
+        self.project.lineEdit().setPlaceholderText("输入或选择课题，便于回看上次组会待办（选填）")
+        project_line.addWidget(self.project, 1)
+        cv.addWidget(self.project_row)
+        self.project_row.hide()
         cv.addSpacing(14)
         cv.addWidget(divider())
         cv.addSpacing(18)
@@ -193,7 +230,26 @@ class HomePage(QScrollArea):
         v.addStretch(3)
 
         self.set_mode(mode)
+        self.research.toggled.connect(self._change_session)
         self.refresh_greeting()
+
+    def _change_session(self, on):
+        self.project_row.setVisible(on)
+        self.sub.setText("按课题归档，转写后可指定导师并核对实验进展、论文修改与分工" if on
+                         else "说话的同时出文字，结束后自动整理成纪要")
+        self.demo.setText("打开组会示例" if on else "打开示例会议")
+        self.title_edit.setPlaceholderText("本次组会主题（可不填）" if on else "这场会议叫什么？（可不填）")
+        self.start_btn.setText("开始组会" if on else "开始记录")
+
+    def set_projects(self, projects):
+        names = list(dict.fromkeys(p for p in projects if p))
+        if names == [self.project.itemText(i) for i in range(self.project.count())]:
+            return
+        current = self.project.currentText()
+        self.project.clear()
+        self.project.addItems(names)
+        self.project.setCurrentIndex(-1)
+        self.project.setEditText(current)
 
     def refresh_greeting(self) -> None:
         h = datetime.now().hour

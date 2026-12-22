@@ -37,7 +37,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app import __app_name__, review
+from app import __app_name__, review, research
+from app.ui.research import ResearchActions, REGULAR_QUESTIONS, LAB_QUESTIONS
 from app.ui.review import ReviewActions, form, button, endpoint, local
 from app.ui.components import link_timestamps
 from app.audio_recorder import DualTrackRecorder
@@ -284,7 +285,7 @@ class _AskMeetingWorker(QThread):
 # ---------------------------------------------------------------------------
 
 
-class MainWindow(QMainWindow, ReviewActions):
+class MainWindow(QMainWindow, ReviewActions, ResearchActions):
     """Sidebar + content sheet with three scenes: start, live recording, meeting document."""
 
     live_update = Signal(object, object)  # (LiveTranscriber session, LiveUtterance)
@@ -304,6 +305,7 @@ class MainWindow(QMainWindow, ReviewActions):
         self._temp_capture_dir: Path | None = None
         self._template_id = config.summary_template_id if config.summary_template_id in SUMMARY_TEMPLATES else "standard"
 
+        self._capture_profile = None
         self._transcribe_worker: _TranscribeWorker | None = None
         self._summarize_worker: _SummarizeWorker | None = None
         self._ask_worker: _AskMeetingWorker | None = None
@@ -375,6 +377,7 @@ class MainWindow(QMainWindow, ReviewActions):
         row.addWidget(sheet, 1)
 
         self.home = HomePage(self.config.record_mode)
+        self.home.research.setChecked(self._template_id == research.ID)
         self.home.start_requested.connect(self._start_recording)
         self.home.import_requested.connect(self._import_audio_dialog)
         self.home.mode_changed.connect(self._on_mode_changed)
@@ -425,7 +428,7 @@ class MainWindow(QMainWindow, ReviewActions):
 
         self.search_edit = QLineEdit()
         self.search_edit.setObjectName("SearchEdit")
-        self.search_edit.setPlaceholderText("搜索标题、发言和纪要")
+        self.search_edit.setPlaceholderText("搜索课题、标题和发言")
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.addAction(icons.icon("search", C["text3"]), QLineEdit.ActionPosition.LeadingPosition)
         self.search_edit.textChanged.connect(self._apply_history_filter)
@@ -490,6 +493,11 @@ class MainWindow(QMainWindow, ReviewActions):
         self.save_info.setObjectName("MutedLabel")
         self.save_info.hide()
         head.addWidget(self.save_info)
+        self.research_btn = button("指定导师", self._research_settings)
+        self.research_btn.setToolTip("修改科研课题、指定导师或单独更新导师意见")
+        self.research_btn.setObjectName("ResearchProfile")
+        head.addWidget(self.research_btn)
+        self.research_btn.hide()
         self.version_btn = button("历史版本",self._version)
         head.addWidget(self.version_btn)
         self.export_btn = QPushButton("导出")
@@ -673,16 +681,14 @@ class MainWindow(QMainWindow, ReviewActions):
         area.setSpacing(10)
         chips = QHBoxLayout()
         chips.setSpacing(6)
-        for label, prompt in (
-            ("待办和负责人", "列出所有待办事项、负责人和截止时间"),
-            ("还有哪些分歧", "会议中有哪些分歧或尚未解决的问题？"),
-            ("写一段群通知", "整理一段 200 字以内适合发群里的会议同步"),
-        ):
+        self.qa_chips = []
+        for label, prompt in REGULAR_QUESTIONS:
             chip = QPushButton(label)
             chip.setObjectName("ChipBtn")
             chip.setToolTip(prompt)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.clicked.connect(lambda _checked=False, q=prompt: self._ask_question(q))
+            chip.clicked.connect(lambda _checked=False, c=chip: self._ask_question(c.toolTip()))
+            self.qa_chips.append(chip)
             chips.addWidget(chip)
         chips.addStretch(1)
         area.addLayout(chips)
@@ -709,6 +715,9 @@ class MainWindow(QMainWindow, ReviewActions):
         self.right_tabs.addTab(self.minutes_stack, "纪要")
         self.right_tabs.addTab(qa_tab, "提问")
         self.right_tabs.addTab(self._task_page(),"待办")
+        self.right_tabs.addTab(self._group_page(),"组会")
+        self.right_tabs.setTabVisible(3, False)
+        self.right_tabs.currentChanged.connect(lambda i: self._fill_quotes() if i == 3 else None)
         self.right_tabs.currentChanged.connect(lambda i:self._leave_editor() if i else None)
         v.addWidget(self.right_tabs, 1)
         return pane
@@ -1069,6 +1078,7 @@ class MainWindow(QMainWindow, ReviewActions):
             inform(self, "没能打开录音设备", str(exc), kind="warn")
             return
 
+        self._capture_profile = self._session_fields()
         self._started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         self._draft = None
         self._markers = []
@@ -1201,8 +1211,8 @@ class MainWindow(QMainWindow, ReviewActions):
             title=clean_title,
             duration_seconds=res.duration_seconds,
             source_mode=res.mode,
-            template_id=self._template_id,
             segments=live.segments() if live else [],
+            **(self._capture_profile or self._session_fields()),
         )
         self._persist(record)
         self.current_record = record
@@ -1268,7 +1278,7 @@ class MainWindow(QMainWindow, ReviewActions):
             meeting_id=meeting_id,
             title=clean_title,
             source_mode="import",
-            template_id=self._template_id,
+            **self._session_fields(),
         )
         self._persist(record)
         self.current_record = record
@@ -1423,6 +1433,9 @@ class MainWindow(QMainWindow, ReviewActions):
         record = self.current_record
         if not record or not record.segments or self._is_processing():
             return
+        if template_id == research.ID:
+            self._research_settings()
+            return
         if record.minutes_markdown.strip() and not confirm(
             self, "重新生成纪要？", f"会用「{SUMMARY_TEMPLATES[template_id].name}」重写，替换现在这份纪要。", ok="重新生成"
         ):
@@ -1430,7 +1443,8 @@ class MainWindow(QMainWindow, ReviewActions):
         self._template_id = template_id
         self.config.summary_template_id = template_id
         self.config.save()
-        self._start_summarize(record, fallback_if_unavailable=False)
+        self._start_summarize(record, fallback_if_unavailable=False,
+                              profile=replace(record, template_id=template_id))
 
     def _start_refine_minutes(self) -> None:
         record = self.current_record
@@ -1456,29 +1470,37 @@ class MainWindow(QMainWindow, ReviewActions):
             return
         self._run_minutes_worker(record, refine_instruction=instruction)
 
-    def _start_summarize(self, record: MeetingRecord, fallback_if_unavailable: bool = False) -> None:
+    def _start_summarize(self, record: MeetingRecord, fallback_if_unavailable: bool = False, profile=None) -> None:
+        self._leave_editor()
+        request = profile or record
         ready, err = self._verify_llm_ready()
         if ready:
-            self._run_minutes_worker(record, refine_instruction=None)
+            self._run_minutes_worker(record, refine_instruction=None, profile=request)
             return
-        if not record.minutes_markdown.strip():
+        if not record.minutes_markdown.strip() or request.is_research:
+            self._set_profile(record, request)
             record.minutes_markdown = build_offline_basic_minutes(record)
-            record.llm_model_used = "离线基础整理（待配置大模型）"
+            record.llm_model_used = "本机原话整理" if record.is_research else "离线基础整理（待配置大模型）"
+            if record.is_research:
+                review.merge_tasks(record)
             self._persist(record)
             if self._is_current(record):
+                self._render_transcript(record)
                 self._render_minutes(record)
                 self._update_meta(record)
+                self.right_tabs.setCurrentIndex(0)
             self._reload_history(select_id=self.current_record.meeting_id if self.current_record else None)
         if fallback_if_unavailable:
-            self.toast.notify("大模型没连上，先放了一份基础整理", kind="warn", action="去设置", slot=self._open_llm_dialog)
+            msg = "模型未连接，已按组会原话整理" if request.is_research else "大模型没连上，先放了一份基础整理"
+            self.toast.notify(msg, kind="warn", action="去设置", slot=self._open_llm_dialog)
         else:
             self._offer_llm_setup(err)
 
-    def _run_minutes_worker(self, record: MeetingRecord, refine_instruction: str | None) -> None:
+    def _run_minutes_worker(self, record: MeetingRecord, refine_instruction: str | None, profile=None) -> None:
         self._leave_editor()
-        if not self._allow_meeting_text(record):
+        request = profile or record
+        if not self._allow_meeting_text(request):
             return
-        record.template_id = self._template_id
         self._busy_record = record
         verb = "润色" if refine_instruction else "撰写"
         self._set_busy_ui(True, f"{self.config.active_llm_model} 正在{verb}纪要")
@@ -1489,11 +1511,11 @@ class MainWindow(QMainWindow, ReviewActions):
         self.summary_timer.start()
 
         self._summarize_worker = _SummarizeWorker(
-            replace(self.config), record, self._template_id, refine_instruction=refine_instruction
+            replace(self.config), request, request.template_id, refine_instruction=refine_instruction
         )
         self._summarize_worker.token.connect(self._summary_buf.append)
         self._summarize_worker.status.connect(self.banner_lbl.setText)
-        self._summarize_worker.finished_ok.connect(lambda md: self._on_summary_done(record, md))
+        self._summarize_worker.finished_ok.connect(lambda md: self._on_summary_done(record, md, request))
         self._summarize_worker.failed.connect(lambda err: self._on_summary_failed(record, err))
         self._summarize_worker.start()
 
@@ -1518,19 +1540,27 @@ class MainWindow(QMainWindow, ReviewActions):
         self._summary_buf = []
         self._summary_painted = ""
 
-    def _on_summary_done(self, record: MeetingRecord, md_text: str) -> None:
+    def _on_summary_done(self, record: MeetingRecord, md_text: str, profile=None) -> None:
         self._finish_summary()
+        if profile is not None:
+            self._set_profile(record, profile)
         record.minutes_markdown = md_text
         review.merge_tasks(record)
         provider_tag = "Ollama" if self.config.llm_provider == "ollama" else self.config.llm_preset.upper()
         record.llm_model_used = f"{provider_tag} / {self.config.active_llm_model}"
+        if record.is_research and "本机原话整理" in md_text.splitlines()[0]:
+            record.llm_model_used = "本机原话整理"
         self._persist(record)
         self._set_busy_ui(False)
         self._reload_history(select_id=self.current_record.meeting_id if self.current_record else None)
         if self._is_current(record):
+            self._render_transcript(record)
             self._render_minutes(record)
             self._update_meta(record)
-            self.toast.notify("纪要写好了", action="导出 Word", slot=self._export_word)
+            if record.is_research and not record.advisor_keys():
+                self.toast.notify("已整理组会，可补选导师后单独更新意见", action="指定导师", slot=self._research_settings)
+            else:
+                self.toast.notify("纪要写好了", action="导出 Word", slot=self._export_word)
         else:
             self.toast.notify(f"「{record.title}」的纪要写好了", action="查看", slot=lambda: self._open_meeting(record.meeting_id))
         self._notify_tray("纪要写好了", f"「{record.title}」可以查看和导出了")
@@ -1553,6 +1583,9 @@ class MainWindow(QMainWindow, ReviewActions):
         q = question.strip()
         record = self.current_record
         if not q or not record or self._is_processing():
+            return
+        if record.is_research and not record.advisor_keys() and q == LAB_QUESTIONS[0][1]:
+            self.toast.notify("请先指定本场导师，避免误认发言人", action="指定导师", slot=self._research_settings)
             return
         if not record.segments and not record.minutes_markdown.strip():
             self.toast.notify("这场会议还没有文字，暂时不能提问", kind="info")
@@ -1705,9 +1738,17 @@ class MainWindow(QMainWindow, ReviewActions):
         self.append_qa_btn.setEnabled(idle and bool(rec and rec.qa_history))
         self.clear_qa_btn.setEnabled(idle and bool(rec and rec.qa_history))
         self.version_btn.setEnabled(idle and bool(rec))
+        self.research_btn.setEnabled(idle and has_text)
+        self.right_tabs.widget(3).setEnabled(idle)
+        for tid, act in self._template_acts.items():
+            act.setText(SUMMARY_TEMPLATES[tid].name + ("    ✓" if rec and tid == rec.template_id else ""))
 
     def _update_meta(self, record: MeetingRecord) -> None:
         parts: list[str] = []
+        if record.is_research:
+            parts.append("科研组会")
+            if record.project:
+                parts.append(record.project)
         dt = parse_created(record.created_at)
         if dt is not None:
             day = f"{dt.month}月{dt.day}日" if dt.year == datetime.now().year else f"{dt.year}年{dt.month}月{dt.day}日"
@@ -1740,6 +1781,7 @@ class MainWindow(QMainWindow, ReviewActions):
         except OSError as exc:
             self.toast.notify("无法读取会议目录："+str(exc),kind="warn")
             return
+        self.home.set_projects(r.project for r in records)
         self._search_index = {r.meeting_id:r.search for r in records}
         self.history_list.blockSignals(True)
         self.history_list.clear()
@@ -1916,6 +1958,7 @@ class MainWindow(QMainWindow, ReviewActions):
     def _render_transcript(self, record: MeetingRecord) -> None:
         self.transcript_view.setExtraSelections([])
         self._markers_view(record)
+        self._sync_research(record)
         n_seg = len(record.segments)
         n_spk = len(record.unique_speakers())
         self.tr_count_lbl.setText(f"{n_spk} 人 · {n_seg} 段" if n_seg else "")

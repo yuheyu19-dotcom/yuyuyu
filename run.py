@@ -50,6 +50,16 @@ def main() -> int:
             window._demo()
             window._jump(39)
             export_to_docx(window.current_record, Path(tmp) / "test.docx")
+            if window.task_list.count() != 2 or not window.transcript_view.extraSelections():
+                return 1
+            window._prepare_new_session()
+            window.home.research.click()
+            window.home.demo.click()
+            window.right_tabs.setCurrentIndex(3)
+            if not window.current_record.is_research or window.quotes.count() != 3:
+                return 3
+            window._open_quote(window.quotes.item(1))
+            export_to_docx(window.current_record, Path(tmp) / "科研组会.docx")
             if "--test-audio" in sys.argv:
                 cfg.models_dir = sys.argv[sys.argv.index("--test-audio") + 1]
                 from app.transcriber import OfflineMeetingTranscriber

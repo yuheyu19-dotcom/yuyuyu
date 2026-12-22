@@ -13,6 +13,7 @@ from docx.oxml.ns import nsdecls, qn
 from docx.shared import Cm, Pt, RGBColor
 
 from app.models import MeetingRecord, format_timestamp
+from app.research import plain
 
 
 FONT_NAME = "Microsoft YaHei"
@@ -42,6 +43,11 @@ def export_to_markdown(
         f"| **会议时长** | {format_timestamp(record.duration_seconds)} |",
         f"| **参会发言人** | {'、'.join(speakers) if speakers else '未标注'} |",
     ]
+    if record.is_research:
+        lines.extend([
+            f"| **科研课题** | {plain(record.project) or '未填写'} |",
+            f"| **指定导师** | {plain('、'.join(record.advisor_names())) or '未指定'} |",
+        ])
     if record.llm_model_used:
         lines.append(f"| **整理模型** | `{record.llm_model_used}` |")
     lines.extend(["", "---", ""])
@@ -348,7 +354,7 @@ def export_to_docx(
     # Subtitle tag + Main Title
     tag_p = doc.add_paragraph()
     tag_p.paragraph_format.space_after = Pt(2)
-    tag_r = tag_p.add_run("MEETING MINUTES · 会议纪要")
+    tag_r = tag_p.add_run("RESEARCH MEETING · 科研组会" if record.is_research else "MEETING MINUTES · 会议纪要")
     _set_run_font(tag_r, 8.5, bold=True, color=COLOR_ACCENT)
 
     title_p = doc.add_paragraph()
@@ -369,6 +375,8 @@ def export_to_docx(
             record.llm_model_used or "离线基础整理",
         ),
     ]
+    if record.is_research:
+        meta_grid.append(("科研课题", record.project or "未填写", "指定导师", "、".join(record.advisor_names()) or "未指定"))
     meta_table = doc.add_table(rows=len(meta_grid), cols=4)
     meta_table.alignment = WD_TABLE_ALIGNMENT.CENTER
     meta_table.autofit = False
