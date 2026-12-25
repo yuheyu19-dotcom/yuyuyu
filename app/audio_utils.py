@@ -122,6 +122,62 @@ def mix_tracks_to_wav(
     return float(max_len) / TARGET_SAMPLE_RATE
 
 
+def compress_tracks_to_m4a(
+    mic_path: str | Path | None,
+    sys_path: str | Path | None,
+    output_path: str | Path,
+) -> Path | None:
+    """Mix tracks into a compact mono AAC (.m4a, ~32 kbps) file for optional short-term audio review."""
+    import tempfile
+
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="lmm_mix_") as tmp:
+        wav_path = Path(tmp) / "mixed.wav"
+        dur = mix_tracks_to_wav(mic_path, sys_path, wav_path)
+        if dur <= 0.05 or not wav_path.is_file():
+            return None
+        try:
+            ffmpeg_exe = get_ffmpeg_path()
+            cmd = [
+                ffmpeg_exe,
+                "-nostdin",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                str(TARGET_SAMPLE_RATE),
+                "-c:a",
+                "aac",
+                "-b:a",
+                "32k",
+                "-movflags",
+                "+faststart",
+                str(out),
+            ]
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                check=False,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                return out
+        except Exception:
+            pass
+        # Fallback: copy 16kHz mono wav when AAC encoder is unavailable
+        fallback = out.with_suffix(".wav")
+        fallback.write_bytes(wav_path.read_bytes())
+        return fallback
+
+
 def suppress_speaker_bleed(
     mic_audio: np.ndarray,
     sys_audio: np.ndarray,

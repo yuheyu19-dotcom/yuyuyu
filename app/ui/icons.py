@@ -63,7 +63,22 @@ _PATHS: dict[str, str] = {
     "shield": '<path d="M12 3.2l7.5 2.6v5.4c0 4.7-3 8-7.5 9.6-4.5-1.6-7.5-4.9-7.5-9.6V5.8z"/><path d="M8.8 12l2.3 2.3 4.2-4.6"/>',
     "arrow_down": '<path d="M12 4.5v15"/><path d="M6 13.5l6 6 6-6"/>',
     "window": '<rect x="3.5" y="4.5" width="17" height="15" rx="2.2"/><path d="M3.5 9h17"/>',
+    "panel": '<rect x="3.5" y="4.5" width="17" height="15" rx="2.8"/><path d="M9.5 4.5v15"/><path d="M6.3 8.3h.4"/><path d="M6.3 11.3h.4"/>',
+    "library": '<path d="M4.5 4.5h3.6v15H4.5z"/><path d="M8.1 4.5h3.6v15H8.1z"/><path d="M14 6l3.4-.9 3.6 13.6-3.4.9z"/>',
+    "calendar": '<rect x="4" y="5.2" width="16" height="15" rx="2.4"/><path d="M4 10h16"/><path d="M8.3 3.2v3.6"/><path d="M15.7 3.2v3.6"/>',
+    "clock": '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.3V12l3.2 2"/>',
+    "history": '<path d="M4 12a8 8 0 1 0 2.6-5.9L4 8.5"/><path d="M4 4.3v4.2h4.2"/><path d="M12 8v4.2l2.9 1.8"/>',
+    "bookmark": '<path d="M7 4h10a1.5 1.5 0 0 1 1.5 1.5v15L12 16l-6.5 4.5v-15A1.5 1.5 0 0 1 7 4z"/>',
+    "captions": '<rect x="3.5" y="5" width="17" height="14" rx="2.6"/><path d="M7.3 11.2h5"/><path d="M15 11.2h1.7"/><path d="M7.3 14.8h2"/><path d="M12 14.8h4.7"/>',
+    "tag": '<path d="M4 5.5v6.2a2 2 0 0 0 .6 1.4l7 7a2 2 0 0 0 2.8 0l5.6-5.6a2 2 0 0 0 0-2.8l-7-7a2 2 0 0 0-1.4-.6H5.5A1.5 1.5 0 0 0 4 5.5z"/><path d="M8.3 8.3v.1"/>',
+    "moon": '<path d="M19.5 14.2A8 8 0 0 1 9.8 4.5a8 8 0 1 0 9.7 9.7z"/>',
+    "sun": '<circle cx="12" cy="12" r="4.1"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7"/>',
+    "back": '<path d="M14.5 5.5L8 12l6.5 6.5"/>',
     "power": '<path d="M12 3.5v8"/><path d="M7 6.3a7.5 7.5 0 1 0 10 0"/>',
+    "camera": '<path d="M4 8.5A2.2 2.2 0 0 1 6.2 6.3h2.1l1.4-2h4.6l1.4 2h2.1A2.2 2.2 0 0 1 20 8.5v9a2.2 2.2 0 0 1-2.2 2.2H6.2A2.2 2.2 0 0 1 4 17.5z"/><circle cx="12" cy="12.8" r="3.2"/>',
+    "layers": '<path d="M12 3.5L3.5 8l8.5 4.5L20.5 8z"/><path d="M3.5 12.5L12 17l8.5-4.5"/><path d="M3.5 16.5L12 21l8.5-4.5"/>',
+    "archive": '<rect x="3.5" y="4.5" width="17" height="4.2" rx="1.3"/><path d="M5.2 8.7v9.5a1.8 1.8 0 0 0 1.8 1.8h10a1.8 1.8 0 0 0 1.8-1.8V8.7"/><path d="M9.5 13h5"/>',
+    "replace": '<path d="M4 7.5h12.5"/><path d="M13 4l3.5 3.5L13 11"/><path d="M20 16.5H7.5"/><path d="M11 13l-3.5 3.5L11 20"/>',
 }
 
 _FILLED = {"record", "stop", "pause", "play"}
@@ -72,7 +87,7 @@ _SIZES = (12, 14, 16, 18, 20, 24, 28, 32, 40, 48)
 _icon_cache: dict[tuple, QIcon] = {}
 
 
-def svg_bytes(name: str, color: str, stroke_width: float = 1.8) -> bytes:
+def svg_bytes(name: str, color: str, stroke_width: float = 1.7) -> bytes:
     attrs = _FILL if name in _FILLED else _STROKE.format(sw=stroke_width)
     doc = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24">'
@@ -114,6 +129,21 @@ def icon(name: str, color: str, disabled: str | None = None, on: str | None = No
     return ic
 
 
+def retint(widgets, colors: dict[str, str]) -> None:
+    """After a theme switch: redraw the icons these widgets already carry in the new theme's colors."""
+    known = {ic.cacheKey(): key for key, ic in _icon_cache.items()}
+    for w in widgets:
+        key = known.get(w.icon().cacheKey())
+        if key is None:
+            continue
+        if key[0] == "toggle":
+            _, off_name, on_name, color, disabled = key
+            w.setIcon(toggle_icon(off_name, on_name, colors.get(color, color), colors.get(disabled, disabled)))
+        else:
+            name, *tints = key
+            w.setIcon(icon(name, *(colors.get(t, t) for t in tints)))
+
+
 def toggle_icon(off_name: str, on_name: str, color: str, disabled: str | None = None) -> QIcon:
     """Icon that switches glyph when a checkable button is toggled on."""
     key = ("toggle", off_name, on_name, color, disabled)
@@ -141,9 +171,9 @@ def write_qss_assets(folder: Path, colors: dict[str, str]) -> dict[str, str]:
     """Write the few SVGs that Qt style sheets must load from disk; return {key: url-ready path}."""
     folder.mkdir(parents=True, exist_ok=True)
     specs = {
-        "check": ("check", "#FFFFFF", 2.6),
+        "check": ("check", colors["onact"], 2.6),
         "chevron_down": ("chevron_down", colors["text2"], 2.0),
-        "chevron_down_white": ("chevron_down", "#FFFFFF", 2.0),
+        "chevron_down_onact": ("chevron_down", colors["onact"], 2.0),
         "chevron_down_off": ("chevron_down", colors["faint"], 2.0),
         "chevron_up": ("chevron_up", colors["text2"], 2.0),
         "chevron_up_off": ("chevron_up", colors["faint"], 2.0),

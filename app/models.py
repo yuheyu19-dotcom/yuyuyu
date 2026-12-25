@@ -68,7 +68,9 @@ class MeetingRecord:
     template_id: str = "standard"
     llm_model_used: str = ""
     notes: str = ""
+    context_notes: str = ""  # Optional pre-meeting agenda/keywords sent to LLM (notes stays strictly private)
     markers: list[float] = field(default_factory=list)
+    marker_notes: list[dict] = field(default_factory=list)  # [{"time": float, "note": str, "image": str}]
     tasks: list[dict] = field(default_factory=list)
     versions: list[dict] = field(default_factory=list)
     draft: bool = False
@@ -76,6 +78,7 @@ class MeetingRecord:
     # Research roles use stable speaker keys, never display names or voiceprints.
     project: str = ""
     advisors: list[str] = field(default_factory=list)
+    idea_statuses: dict[str, str] = field(default_factory=dict)  # {str(seg_idx): "待验证"|"已验证"|"暂缓"}
 
     @property
     def is_research(self) -> bool:
@@ -114,6 +117,30 @@ class MeetingRecord:
                 lines.append(f"{speaker}：{seg.text}")
         return "\n".join(lines)
 
+    def marker_detail(self, when: float) -> dict[str, Any] | None:
+        """Return optional note/screenshot metadata for a marker timestamp."""
+        for item in self.marker_notes:
+            if abs(float(item.get("time", -999)) - float(when)) <= 0.6:
+                return item
+        return None
+
+    def upsert_marker(self, when: float, note: str | None = None, image: str | None = None) -> dict[str, Any]:
+        """Add or update a marker timestamp along with optional note text and screenshot path."""
+        t = round(float(when))
+        if t not in self.markers:
+            self.markers.append(t)
+        detail = self.marker_detail(t)
+        if detail is None:
+            detail = {"time": t, "note": "", "image": ""}
+            self.marker_notes.append(detail)
+        if note is not None:
+            detail["note"] = note.strip()
+        if image is not None:
+            detail["image"] = image.strip()
+        if not detail.get("note") and not detail.get("image"):
+            self.marker_notes = [m for m in self.marker_notes if m is not detail]
+        return detail
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "meeting_id": self.meeting_id,
@@ -132,13 +159,16 @@ class MeetingRecord:
             "template_id": self.template_id,
             "llm_model_used": self.llm_model_used,
             "notes": self.notes,
+            "context_notes": self.context_notes,
             "markers": self.markers,
+            "marker_notes": self.marker_notes,
             "tasks": self.tasks,
             "versions": self.versions,
             "draft": self.draft,
             "tasks_initialized": self.tasks_initialized,
             "project": self.project,
             "advisors": list(self.advisors),
+            "idea_statuses": dict(self.idea_statuses),
         }
 
     @classmethod
@@ -155,6 +185,29 @@ class MeetingRecord:
             for m in raw_qa
             if isinstance(m, dict) and m.get("role") and m.get("content")
         ]
+        raw_mnotes = data.get("marker_notes", [])
+        mnotes: list[dict[str, Any]] = []
+        if isinstance(raw_mnotes, list):
+            for item in raw_mnotes:
+                if not isinstance(item, dict):
+                    continue
+                t = item.get("time")
+                if not isinstance(t, (int, float)) or not 0 <= t < 1e9:
+                    continue
+                note = str(item.get("note", "") or "").strip()
+                image = str(item.get("image", "") or "").strip()
+                if note or image:
+                    mnotes.append({"time": float(t), "note": note, "image": image})
+        raw_ideas = data.get("idea_statuses", {})
+        idea_statuses = (
+            {
+                str(k): str(v)
+                for k, v in raw_ideas.items()
+                if isinstance(k, str) and v in ("待验证", "已验证", "暂缓")
+            }
+            if isinstance(raw_ideas, dict)
+            else {}
+        )
         return cls(
             meeting_id=str(data.get("meeting_id", "")),
             title=str(data.get("title", "未命名会议")),
@@ -172,7 +225,9 @@ class MeetingRecord:
             template_id=str(data.get("template_id", "standard")),
             llm_model_used=str(data.get("llm_model_used", "")),
             notes=str(data.get("notes", "")),
+            context_notes=str(data.get("context_notes", "") or ""),
             markers=[float(x) for x in data.get("markers", []) if isinstance(x, (int, float)) and 0 <= x < 1e9],
+            marker_notes=mnotes,
             tasks=[t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("text")],
             versions=[v for v in data.get("versions", []) if isinstance(v, dict) and "md" in v][-10:],
             draft=bool(data.get("draft", False)),
@@ -180,6 +235,7 @@ class MeetingRecord:
             project=str(data.get("project") or "").strip(),
             advisors=[s for s in data["advisors"] if isinstance(s,str) and s]
             if isinstance(data.get("advisors"), list) else [],
+            idea_statuses=idea_statuses,
         )
 
 

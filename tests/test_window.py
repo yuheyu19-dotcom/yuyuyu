@@ -10,9 +10,9 @@ from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from docx import Document
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import QPoint, Qt, QUrl
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QSystemTrayIcon
 
 from app import config as settings
 from app.audio_recorder import RecordingResult
@@ -266,6 +266,170 @@ class WindowTests(unittest.TestCase):
         self.assertNotEqual(r.meeting_id, w.current_record.meeting_id)
         self.assertNotIn("第一场独有内容", w.current_record.minutes_markdown)
         self.assertEqual(w.storage.load_meeting(r.meeting_id).minutes_markdown, "第一场独有内容")
+
+    def test_collapsed_sidebar_always_has_a_way_back(self):
+        from PySide6.QtCore import QPoint
+        from PySide6.QtGui import QShortcut
+        from PySide6.QtTest import QTest
+
+        w = self.w
+        w.setAttribute(Qt.WA_DontShowOnScreen, True)
+        w.show()
+        self.assertFalse(w.rail.isVisible())
+
+        def collapse():
+            w.collapse_btn.click()
+            self.app.processEvents()
+            self.assertFalse(w.sidebar.isVisible())
+            self.assertTrue(w.rail.isVisible())
+            self.assertTrue(w.expand_btn.isVisible())
+            self.assertGreaterEqual(min(w.expand_btn.width(), w.expand_btn.height()), 32)
+
+        def opened():
+            self.app.processEvents()
+            self.assertTrue(w.sidebar.isVisible())
+            self.assertFalse(w.rail.isVisible())
+
+        collapse()
+        QTest.mouseClick(w.expand_btn, Qt.LeftButton)
+        opened()
+        collapse()  # clicking anywhere empty on the strip works too
+        QTest.mouseClick(w.rail, Qt.LeftButton, Qt.NoModifier, QPoint(w.rail.width() // 2, w.rail.height() // 2))
+        opened()
+        collapse()
+        keys = [s for s in w.findChildren(QShortcut) if s.key().toString() == "Ctrl+B"]
+        self.assertEqual(len(keys), 1)
+        keys[0].activated.emit()
+        opened()
+
+    def test_tab_switch_follows_the_pages(self):
+        w = self.w
+        tabs = w.right_tabs
+        for i in range(3):
+            tabs.setCurrentIndex(i)
+            self.assertTrue(tabs.switch.button(i).isChecked())
+        tabs.switch.button(0).click()
+        self.assertEqual(tabs.currentIndex(), 0)
+
+    def test_narrow_toolbar_folds_labels_instead_of_clipping(self):
+        w = self.w
+        w.setAttribute(Qt.WA_DontShowOnScreen, True)
+        w.show()
+        bar = w.doc_toolbar
+        w.right_tabs.setCurrentIndex(0)
+        bar.resize(900, bar.height())
+        bar.fit()
+        self.assertFalse(w.edit_toggle_btn.property("compact"))
+        w.right_tabs.setTabVisible(3, True)  # the widest case: a research meeting has a fourth tab
+        narrow = w.doc_toolbar.parentWidget().minimumWidth()
+        bar.resize(narrow, bar.height())
+        bar.fit()
+        self.assertLessEqual(bar.row.sizeHint().width(), narrow)
+        self.assertTrue(w.edit_toggle_btn.property("compact"))
+        self.assertTrue(w.edit_toggle_btn.text())  # callers still read the label
+        self.assertTrue(w.edit_toggle_btn.toolTip())
+
+    def test_start_page_opens_meetings_and_open_tasks(self):
+        from app.ui.pages import MeetingRow
+
+        w = self.w
+        w._prepare_new_session()
+        w._reload_history()
+        self.assertFalse(w.home.shelf.isHidden())
+        self.assertIn(self.r.title, w.home.caption.text())
+        recent = w.home._recent.itemAt(0).widget()
+        todo = w.home._open_tasks.itemAt(0).widget()
+        self.assertIsInstance(recent, MeetingRow)
+        self.assertIsInstance(todo, MeetingRow)
+        todo.click()
+        self.assertEqual(w.current_record.meeting_id, self.r.meeting_id)
+        self.assertEqual(w.right_tabs.currentIndex(), 2)
+        w._prepare_new_session()
+        recent.click()
+        self.assertIs(w.pages.currentWidget(), w.meeting_page)
+        self.assertEqual(w.right_tabs.currentIndex(), 0)
+
+    def test_pages_keep_clear_of_the_floating_sidebar(self):
+        w = self.w
+        w.setAttribute(Qt.WA_DontShowOnScreen, True)
+        w.show()
+        self.app.processEvents()
+        left = lambda: w.transcript_view.mapTo(w, QPoint(0, 0)).x()
+        self.assertGreaterEqual(left(), w.sidebar.geometry().right())
+        w._toggle_side()
+        self.app.processEvents()
+        self.assertGreaterEqual(left(), w.rail.geometry().right())
+        self.assertLess(left(), w.sidebar.width())
+        w._toggle_side()
+
+    def test_picture_and_avatars_share_one_color_per_person(self):
+        from app.ui import art
+        from app.ui.components import speaker_colors
+        from app.ui.styles import SPEAKER_COLORS
+
+        spans = art.talk_spans(self.r.segments)
+        colors = speaker_colors(self.r)
+        for seg, (voice, start, end) in zip(sorted(self.r.segments, key=lambda s: s.start), spans):
+            self.assertEqual(colors[seg.speaker], SPEAKER_COLORS[voice])
+            self.assertLess(start, end)
+        self.assertEqual(art.cover(spans, 48).size().width(), 48)
+        self.assertEqual(art.talk_spans([]), ())
+
+    def test_picture_stays_still_without_a_graphics_card(self):
+        picture = self.w.home.art
+        self.w._prepare_new_session()
+        self.assertIsNone(picture.stage)
+        for _ in range(400):
+            if picture._shown is not None:
+                break
+            self.app.processEvents()
+            time.sleep(.02)  # unlike QTest.qWait this lets the painting thread run
+        self.assertIsNotNone(picture._shown)
+
+    def test_picture_moves_only_while_it_is_looked_at(self):
+        from app.ui import art, stage
+
+        spans = art.talk_spans(self.r.segments)
+        grains, presence, each = art.grains(spans, 3000)
+        self.assertEqual(grains.shape[1], 8)
+        self.assertEqual({int(v) for v in grains[:, 4]}, {v for v, _, _ in spans})
+        self.assertGreater(each, 100)
+        self.assertTrue(all(stage._shader(name).isValid() for name in stage.PACK))
+
+        picture = stage.Stage()
+        with patch.object(stage.Stage, "_moving", return_value=True):
+            picture._wake()
+            self.assertTrue(picture._timer.isActive())
+            QTest.qWait(200)
+        moved = picture._clock
+        self.assertGreater(moved, 0)
+        QTest.qWait(900)  # nobody looks: it drifts to a halt and stops asking for frames
+        self.assertFalse(picture._timer.isActive())
+        rested = picture._clock
+        QTest.qWait(100)
+        self.assertEqual(picture._clock, rested)
+        picture.deleteLater()
+
+    def test_settings_lead_to_the_engines(self):
+        from PySide6.QtWidgets import QPushButton
+
+        from app.ui.widgets import SettingsDialog
+
+        opened = []
+        state = QLabel("待下载")
+        state.setObjectName("NavWarn")
+
+        def visit():
+            opened.append(True)
+            state.setText("已就绪")
+            state.setObjectName("NavOk")
+
+        with patch("app.ui.widgets.list_audio_devices", return_value=([], [], -1, -1)):
+            dlg = SettingsDialog(self.w.config, self.w, (("离线语音模型", "说明", state, visit),))
+        next(b for b in dlg.findChildren(QPushButton) if b.text() == "去配置").click()
+        self.assertTrue(opened)
+        self.assertTrue([x for x in dlg.findChildren(QLabel) if x.text() == "已就绪"])
+        dlg.deleteLater()
 
     def test_mini_captions_and_sidebar(self):
         from app.live_transcriber import LiveUtterance

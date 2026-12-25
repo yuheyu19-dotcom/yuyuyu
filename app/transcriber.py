@@ -10,9 +10,8 @@ from typing import Callable
 
 import numpy as np
 import sherpa_onnx
-from scipy.cluster.hierarchy import fcluster, linkage
-from scipy.spatial.distance import pdist
 
+from app import speakers
 from app.audio_utils import TARGET_SAMPLE_RATE, load_audio_16k_mono, suppress_speaker_bleed
 from app.config import AppConfig
 from app.glossary import Glossary
@@ -133,6 +132,8 @@ class OfflineMeetingTranscriber:
         self._loaded_key: tuple | None = None
         self._extractor: sherpa_onnx.SpeakerEmbeddingExtractor | None = None
         self._extractor_key: tuple | None = None
+        self._detector: speakers.ChangeDetector | None = None
+        self._detector_key: tuple | None = None
 
     def _get_model_paths(self) -> ModelPaths:
         mgr = ModelManager(self.config.models_dir)
@@ -291,74 +292,12 @@ class OfflineMeetingTranscriber:
         norm = float(np.linalg.norm(mean_v))
         return {0: mean_v / norm} if norm > 1e-8 else {}
 
-    def _split_long_turns_by_timbre(
-        self,
-        audio: np.ndarray,
-        vad_spans: list[_RawSpan],
-        extractor: sherpa_onnx.SpeakerEmbeddingExtractor,
-        sim_threshold: float,
-        cancel_event: threading.Event | None,
-    ) -> list[tuple[float, float]]:
-        """Detect mid-turn speaker changes inside long continuous speech using ERes2Net windows."""
-        sr = TARGET_SAMPLE_RATE
-        win_sec = 2.4
-        min_tail_sec = 1.4
-        turns: list[tuple[float, float]] = []
-
-        for sp in vad_spans:
-            if cancel_event and cancel_event.is_set():
-                raise RuntimeError("用户取消了语音转写")
-            dur = sp.end - sp.start
-            if dur <= 4.2:
-                turns.append((sp.start, sp.end))
-                continue
-
-            sub_bounds: list[tuple[float, float]] = []
-            cur = sp.start
-            while cur < sp.end:
-                nxt = min(sp.end, cur + win_sec)
-                if sp.end - nxt < min_tail_sec:
-                    nxt = sp.end
-                sub_bounds.append((cur, nxt))
-                cur = nxt
-
-            sub_embs = [
-                self._extract_embedding(extractor, audio[int(a * sr) : int(b * sr)])
-                for a, b in sub_bounds
-            ]
-
-            cur_start, cur_end = sub_bounds[0]
-            cur_embs = [sub_embs[0]] if sub_embs[0] is not None else []
-
-            for i in range(1, len(sub_bounds)):
-                a, b = sub_bounds[i]
-                emb = sub_embs[i]
-                if emb is None or not cur_embs:
-                    cur_end = b
-                    if emb is not None:
-                        cur_embs.append(emb)
-                    continue
-
-                prev_emb = cur_embs[-1]
-                mean_emb = np.mean(cur_embs, axis=0)
-                mean_emb = mean_emb / (np.linalg.norm(mean_emb) + 1e-8)
-
-                sim_prev = float(np.dot(prev_emb, emb))
-                sim_mean = float(np.dot(mean_emb, emb))
-                if max(sim_prev, sim_mean) >= sim_threshold:
-                    cur_end = b
-                    cur_embs.append(emb)
-                else:
-                    split_t = _find_quiet_split(audio, a, radius_sec=0.45)
-                    split_t = max(cur_start + 0.5, min(b - 0.5, split_t))
-                    turns.append((cur_start, split_t))
-                    cur_start = split_t
-                    cur_end = b
-                    cur_embs = [emb]
-
-            turns.append((cur_start, cur_end))
-
-        return turns
+    def _get_change_detector(self, paths: ModelPaths) -> speakers.ChangeDetector:
+        key = (str(paths.pyannote_seg_model), str(paths.speaker_embedding_model), self.config.num_threads)
+        if self._detector is None or self._detector_key != key:
+            self._detector = speakers.ChangeDetector(*key)
+            self._detector_key = key
+        return self._detector
 
     def _diarize_by_voiceprint(
         self,
@@ -390,19 +329,16 @@ class OfflineMeetingTranscriber:
             progress_cb(p_mid1, f"{label_prefix}正在加载阿里 3D-Speaker 声纹模型...")
 
         extractor = self._get_embedding_extractor(paths)
-        sim_th = float(np.clip(self.config.speaker_similarity_threshold, 0.18, 0.72))
-
         if progress_cb:
             p_mid2 = progress_start + (progress_end - progress_start) * 0.45
             progress_cb(p_mid2, f"{label_prefix}正在检测连续对话中的音色切换点...")
 
-        turns = self._split_long_turns_by_timbre(
-            audio=audio,
-            vad_spans=vad_spans,
-            extractor=extractor,
-            sim_threshold=sim_th,
-            cancel_event=cancel_event,
-        )
+        def check() -> None:
+            if cancel_event and cancel_event.is_set():
+                raise RuntimeError("用户取消了语音转写")
+
+        cuts = self._get_change_detector(paths).cut(audio, [(sp.start, sp.end) for sp in vad_spans], check)
+        turns = [(a, b) for a, b, _, _ in cuts]
         if not turns:
             return [], {}
 
@@ -419,68 +355,41 @@ class OfflineMeetingTranscriber:
                 pct = progress_start + frac * (progress_end - progress_start)
                 progress_cb(pct, f"{label_prefix}提取声纹特征 ({idx + 1}/{n_turns})...")
 
-        anchor_indices = [
-            i for i, ((a, b), e) in enumerate(zip(turns, turn_embs))
-            if e is not None and (b - a) >= 0.80
-        ]
-        if not anchor_indices:
-            anchor_indices = [i for i, e in enumerate(turn_embs) if e is not None]
-
-        if not anchor_indices:
+        heard = [i for i, e in enumerate(turn_embs) if e is not None and turns[i][1] - turns[i][0] >= 0.5]
+        heard = heard or [i for i, e in enumerate(turn_embs) if e is not None]
+        if not heard:
             return [_RawSpan(start=a, end=b, speaker_id=0) for a, b in turns], {}
 
         if progress_cb:
             p_clust = progress_start + (progress_end - progress_start) * 0.94
-            progress_cb(p_clust, f"{label_prefix}正在执行声纹余弦聚类与熟人匹配...")
+            progress_cb(p_clust, f"{label_prefix}正在判断有几个人在说话...")
 
-        anchor_labels: dict[int, int] = {}
-        if len(anchor_indices) == 1:
-            anchor_labels[anchor_indices[0]] = 0
-        else:
-            mat = np.stack([turn_embs[i] for i in anchor_indices])  # type: ignore[arg-type]
-            dists = np.clip(pdist(mat, metric="cosine"), 0.0, 2.0)
-            Z = linkage(dists, method="average")
+        secs = np.array([turns[i][1] - turns[i][0] for i in heard])
+        vecs = np.stack([turn_embs[i] for i in heard])  # type: ignore[arg-type]
+        expected = max(0, int(self.config.expected_speakers))
+        labels = speakers.group(
+            vecs, secs, expected, speakers.leaning(self.config.speaker_similarity_threshold),
+            speakers.bonds([cuts[i] for i in heard]),
+        )
 
-            expected = int(self.config.expected_speakers)
-            if expected > 0:
-                k = min(expected, len(anchor_indices))
-                raw_ids = fcluster(Z, t=k, criterion="maxclust")
-            else:
-                dist_threshold = max(0.10, min(0.95, 1.0 - sim_th))
-                raw_ids = fcluster(Z, t=dist_threshold, criterion="distance")
+        def voices() -> dict[int, np.ndarray]:
+            sums = {int(k): (vecs[labels == k] * secs[labels == k][:, None]).sum(0) for k in np.unique(labels)}
+            return {k: v / (np.linalg.norm(v) + 1e-8) for k, v in sums.items()}
 
-            for idx_pos, cid in zip(anchor_indices, raw_ids):
-                anchor_labels[idx_pos] = int(cid) - 1
+        centroids = voices()
+        if not expected and len(centroids) > 1:  # two groups that both sound like one known person are that person
+            known = VoiceprintDB(self.config.voiceprints_path)
+            limit = float(np.clip(self.config.voiceprint_match_threshold, 0.30, 0.80))
+            first: dict[str, int] = {}
+            for cid, vec in centroids.items():
+                match = known.match_clusters({cid: vec}, threshold=limit)
+                if match:
+                    labels[labels == cid] = first.setdefault(match[cid][0], cid)
+            centroids = voices()
 
-        cluster_vecs: dict[int, list[np.ndarray]] = {}
-        for i, cid in anchor_labels.items():
-            vec = turn_embs[i]
-            if vec is not None:
-                cluster_vecs.setdefault(cid, []).append(vec)
-        centroids: dict[int, np.ndarray] = {}
-        for cid, vecs in cluster_vecs.items():
-            c = np.mean(vecs, axis=0)
-            centroids[cid] = c / (np.linalg.norm(c) + 1e-8)
-
-        final_labels: list[int] = [0] * n_turns
-        for i in range(n_turns):
-            if i in anchor_labels:
-                final_labels[i] = anchor_labels[i]
-                continue
-            emb = turn_embs[i]
-            if emb is not None and centroids:
-                best_cid = max(centroids, key=lambda c: float(np.dot(centroids[c], emb)))
-                best_sim = float(np.dot(centroids[best_cid], emb))
-                if best_sim >= sim_th - 0.12 or int(self.config.expected_speakers) > 0:
-                    final_labels[i] = best_cid
-                    continue
-            a, b = turns[i]
-            mid = 0.5 * (a + b)
-            nearest = min(
-                anchor_indices,
-                key=lambda ai: min(abs(turns[ai][0] - mid), abs(turns[ai][1] - mid)),
-            )
-            final_labels[i] = anchor_labels[nearest]
+        # turns too short to judge go with the nearest one that could be
+        by_turn = dict(zip(heard, labels.tolist()))
+        final_labels = [by_turn[min(heard, key=lambda j: abs(j - i))] for i in range(n_turns)]
 
         raw_spans = [
             _RawSpan(start=a, end=b, speaker_id=cid)

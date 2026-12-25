@@ -42,16 +42,20 @@ from app.glossary import Glossary
 from app.model_manager import MODEL_SPECS, ModelManager
 from app.summarizer import (
     CLOUD_API_PRESETS,
+    SUMMARY_TEMPLATES,
     check_cloud_api_status,
     check_ollama_status,
+    load_custom_templates,
     pull_ollama_model,
+    save_custom_templates,
     start_local_ollama_background,
 )
+from app.models import SummaryTemplate
 from app.transcriber import OfflineMeetingTranscriber
 from app.ui import icons
 from app.ui.components import divider
 from app.ui.feedback import AppDialog, FormDialog, ToggleSwitch, ask_text, confirm, inform
-from app.ui.styles import C, create_app_icon, polish_combos
+from app.ui.styles import C, create_app_icon, emphasize, polish_combos, repolish
 from app.voiceprint_db import VoiceprintDB
 
 
@@ -141,7 +145,7 @@ class ModelSetupDialog(AppDialog):
             left = QVBoxLayout()
             left.setSpacing(2)
             title = QLabel(f"{spec.display_name}  ({spec.approx_mb:.1f} MB)")
-            title.setStyleSheet(f"font-weight: 700; color: {C['ink']};")
+            emphasize(title)
             desc = QLabel(spec.description)
             desc.setObjectName("MutedLabel")
             desc.setWordWrap(True)
@@ -564,7 +568,7 @@ class LLMSetupDialog(FormDialog):
         ok, models, msg = check_cloud_api_status(url, key)
         self.cloud_status_lbl.setText(f"{msg}，点「保存并应用」后生效" if ok else msg)
         self.cloud_status_lbl.setStyleSheet(
-            f"color: {C['brand_text'] if ok else C['red_text']}; font-weight: 700;"
+            f"color: {C['brand_text'] if ok else C['red_text']};"
         )
         if ok and models:
             cur = self.cloud_model_combo.currentText().strip()
@@ -583,24 +587,22 @@ class LLMSetupDialog(FormDialog):
         if ok:
             if models:
                 self.ollama_status_lbl.setText(f"已连接（检测到 {len(models)} 个本地模型）")
-                self.ollama_status_lbl.setStyleSheet(f"color: {C['brand_text']}; font-weight: 700;")
+                self.ollama_status_lbl.setStyleSheet(f"color: {C['brand_text']};")
                 self.installed_combo.addItems(models)
                 self.installed_combo.setCurrentText(current_text if current_text in models else models[0])
             else:
                 self.ollama_status_lbl.setText("Ollama 运行中，但尚未下载模型，请在下方拉取 qwen2.5:7b")
-                self.ollama_status_lbl.setStyleSheet(f"color: {C['amber']}; font-weight: 700;")
+                self.ollama_status_lbl.setStyleSheet(f"color: {C['amber']};")
                 self.installed_combo.setCurrentText(current_text)
             self.pull_btn.setEnabled(True)
         else:
             self.ollama_status_lbl.setText(err)
-            self.ollama_status_lbl.setStyleSheet(f"color: {C['red_text']}; font-weight: 700;")
+            self.ollama_status_lbl.setStyleSheet(f"color: {C['red_text']};")
             self.installed_combo.setCurrentText(current_text)
             self.pull_btn.setEnabled(False)
 
     def _launch_install_terminal(self) -> None:
-        target_models_dir = os.environ.get("OLLAMA_MODELS") or (
-            "E:\\OllamaModels" if Path("E:/").exists() else str(Path.home() / "OllamaModels")
-        )
+        target_models_dir = os.environ.get("OLLAMA_MODELS") or str(Path.home() / "OllamaModels")
         target_models_dir = target_models_dir.replace("'", "''")
         cmd = (
             f"Write-Host '=== 1/3 设置 Ollama 模型存储目录到 {target_models_dir} ===' -ForegroundColor Cyan; "
@@ -766,6 +768,8 @@ class VoiceprintDialog(AppDialog):
     def _reload_list(self) -> None:
         self.db.load()
         self.list_widget.clear()
+        self.list_widget.setWordWrap(True)
+        self.list_widget.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         if not self.db.profiles:
             item = QListWidgetItem("还没有录入任何人。可以在会议页点「发言人」存入，或从下面选一段单人录音")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
@@ -1011,6 +1015,238 @@ class SpeakerRenameDialog(AppDialog):
 
 
 # ---------------------------------------------------------------------------
+# Custom Summary Templates Dialog
+# ---------------------------------------------------------------------------
+
+
+class CustomTemplatesDialog(AppDialog):
+    """Create, edit, duplicate, and delete user-defined Markdown summary templates."""
+
+    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.config = config
+        self._templates: list[SummaryTemplate] = list(
+            load_custom_templates(config.custom_templates_path).values()
+        )
+        self._current_idx = -1
+        self.setWindowTitle("自定义纪要模板")
+        self.setMinimumSize(780, 560)
+        self._build_ui()
+        self._reload_list()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 20, 22, 18)
+        outer.setSpacing(12)
+
+        intro = QLabel(
+            "按团队或课题习惯定制专属纪要模板，保存在本机 custom_templates.json。"
+            "正文模板支持占位符：{title}、{created_at}、{duration}、{speakers}、{glossary_block}、{transcript}。"
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("MutedLabel")
+        outer.addWidget(intro)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        self.list_widget = QListWidget()
+        self.list_widget.setFixedWidth(220)
+        self.list_widget.currentRowChanged.connect(self._on_select)
+        left.addWidget(self.list_widget, 1)
+
+        lbtns = QHBoxLayout()
+        lbtns.setSpacing(6)
+        add_btn = QPushButton("新建模板")
+        add_btn.setObjectName("PrimaryBtn")
+        add_btn.clicked.connect(self._new_template)
+        del_btn = QPushButton("删除")
+        del_btn.setObjectName("DangerBtn")
+        del_btn.clicked.connect(self._delete_current)
+        lbtns.addWidget(add_btn, 1)
+        lbtns.addWidget(del_btn)
+        left.addLayout(lbtns)
+        body.addLayout(left)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("例如：实验室月度汇报 / 论文审稿讨论")
+        self.desc_edit = QLineEdit()
+        self.desc_edit.setPlaceholderText("一句话说明这个模板适合什么场景")
+        self.base_combo = QComboBox()
+        self.base_combo.addItem("从内置模板填入结构…", "")
+        for tid, tpl in SUMMARY_TEMPLATES.items():
+            if tid != "research":
+                self.base_combo.addItem(f"参考：{tpl.name}", tid)
+        self.base_combo.currentIndexChanged.connect(self._apply_preset_base)
+        form.addRow("模板名称：", self.name_edit)
+        form.addRow("场景说明：", self.desc_edit)
+        form.addRow("快捷参考：", self.base_combo)
+        right.addLayout(form)
+
+        sys_lbl = QLabel("角色与写作要求（System Prompt，可留空使用默认严谨秘书要求）：")
+        sys_lbl.setObjectName("MutedLabel")
+        right.addWidget(sys_lbl)
+        self.sys_edit = QPlainTextEdit()
+        self.sys_edit.setFixedHeight(78)
+        right.addWidget(self.sys_edit)
+
+        usr_lbl = QLabel("输出结构与提示词模板（必须包含你要的 Markdown 标题与表格结构）：")
+        usr_lbl.setObjectName("MutedLabel")
+        right.addWidget(usr_lbl)
+        self.usr_edit = QPlainTextEdit()
+        self.usr_edit.setPlaceholderText(
+            "例如：\n请根据以下会议逐字稿整理纪要：\n\n"
+            "> **核心结论**：...\n\n## 1. 关键进展\n## 2. 问题与方案\n## 3. 下一步计划\n"
+            "| 任务 | 负责人 | 截止时间 |\n| --- | --- | --- |\n\n---\n{transcript}"
+        )
+        right.addWidget(self.usr_edit, 1)
+
+        apply_row = QHBoxLayout()
+        self.save_item_btn = QPushButton("暂存当前模板改动")
+        self.save_item_btn.clicked.connect(self._commit_current)
+        apply_row.addWidget(self.save_item_btn)
+        apply_row.addStretch()
+        right.addLayout(apply_row)
+
+        body.addLayout(right, 1)
+        outer.addLayout(body, 1)
+
+        foot = QHBoxLayout()
+        foot.addStretch()
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        done_btn = QPushButton("保存全部模板")
+        done_btn.setObjectName("PrimaryBtn")
+        done_btn.clicked.connect(self._save_all)
+        foot.addWidget(cancel_btn)
+        foot.addWidget(done_btn)
+        outer.addLayout(foot)
+        polish_combos(self)
+
+    def _set_editor_enabled(self, on: bool) -> None:
+        for w in (self.name_edit, self.desc_edit, self.base_combo, self.sys_edit, self.usr_edit, self.save_item_btn):
+            w.setEnabled(on)
+
+    def _reload_list(self, select_row: int = 0) -> None:
+        self.list_widget.blockSignals(True)
+        self.list_widget.clear()
+        for t in self._templates:
+            self.list_widget.addItem(t.name)
+        self.list_widget.blockSignals(False)
+        if self._templates:
+            row = max(0, min(select_row, len(self._templates) - 1))
+            self._current_idx = row
+            self.list_widget.setCurrentRow(row)
+            self._load_into_editor(self._templates[row])
+            self._set_editor_enabled(True)
+        else:
+            self._current_idx = -1
+            self.name_edit.clear()
+            self.desc_edit.clear()
+            self.sys_edit.clear()
+            self.usr_edit.clear()
+            self._set_editor_enabled(False)
+
+    def _load_into_editor(self, tpl: SummaryTemplate) -> None:
+        self.name_edit.setText(tpl.name)
+        self.desc_edit.setText(tpl.description)
+        self.sys_edit.setPlainText(tpl.system_prompt)
+        self.usr_edit.setPlainText(tpl.user_prompt_template)
+        self.base_combo.blockSignals(True)
+        self.base_combo.setCurrentIndex(0)
+        self.base_combo.blockSignals(False)
+
+    def _commit_current(self) -> bool:
+        if not (0 <= self._current_idx < len(self._templates)):
+            return True
+        name = self.name_edit.text().strip()
+        usr = self.usr_edit.toPlainText().strip()
+        if not name or not usr:
+            inform(self, "请填写模板名称和结构内容", "模板名称和输出结构不能为空。", kind="warn")
+            return False
+        cur = self._templates[self._current_idx]
+        self._templates[self._current_idx] = SummaryTemplate(
+            id=cur.id,
+            name=name,
+            description=self.desc_edit.text().strip() or "自定义模板",
+            system_prompt=self.sys_edit.toPlainText().strip() or SUMMARY_TEMPLATES["standard"].system_prompt,
+            user_prompt_template=usr,
+        )
+        it = self.list_widget.item(self._current_idx)
+        if it is not None:
+            it.setText(name)
+        return True
+
+    def _on_select(self, row: int) -> None:
+        if row == self._current_idx or row < 0:
+            return
+        if 0 <= self._current_idx < len(self._templates):
+            self._commit_current()
+        self._current_idx = row
+        if 0 <= row < len(self._templates):
+            self._load_into_editor(self._templates[row])
+
+    def _new_template(self) -> None:
+        if 0 <= self._current_idx < len(self._templates):
+            self._commit_current()
+        import time as _time
+
+        tid = f"custom_{int(_time.time() * 1000) % 10000000}"
+        base = SUMMARY_TEMPLATES["standard"]
+        tpl = SummaryTemplate(
+            id=tid,
+            name=f"自定义模板 {len(self._templates) + 1}",
+            description="我的自定义会议纪要结构",
+            system_prompt=base.system_prompt,
+            user_prompt_template=(
+                "请根据以下会议信息与逐字稿，生成结构化会议纪要：\n\n"
+                "- **主题**：{title}\n- **时间**：{created_at}\n- **参会人**：{speakers}\n\n"
+                "{glossary_block}"
+                "> **核心结论**：1~2 句话概括关键结论。\n\n"
+                "## 1. 核心讨论\n"
+                "## 2. 决定事项\n"
+                "## 3. 待办事项\n"
+                "| 待办事项 | 负责人 | 截止时间 |\n| --- | --- | --- |\n\n"
+                "---\n【会议录音逐字稿】\n{transcript}"
+            ),
+        )
+        self._templates.append(tpl)
+        self._reload_list(len(self._templates) - 1)
+        self.name_edit.selectAll()
+        self.name_edit.setFocus()
+
+    def _apply_preset_base(self) -> None:
+        tid = str(self.base_combo.currentData() or "")
+        if not tid or tid not in SUMMARY_TEMPLATES:
+            return
+        base = SUMMARY_TEMPLATES[tid]
+        self.sys_edit.setPlainText(base.system_prompt)
+        self.usr_edit.setPlainText(base.user_prompt_template)
+
+    def _delete_current(self) -> None:
+        if not (0 <= self._current_idx < len(self._templates)):
+            return
+        name = self._templates[self._current_idx].name
+        if confirm(self, f"删除模板「{name}」？", "删除后不会影响已生成的历史纪要。", ok="删除", danger=True):
+            self._templates.pop(self._current_idx)
+            self._reload_list(max(0, self._current_idx - 1))
+
+    def _save_all(self) -> None:
+        if 0 <= self._current_idx < len(self._templates):
+            if not self._commit_current():
+                return
+        save_custom_templates(self.config.custom_templates_path, self._templates)
+        self.accept()
+
+
+# ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
 
@@ -1018,11 +1254,13 @@ class SpeakerRenameDialog(AppDialog):
 class SettingsDialog(FormDialog):
     """Settings grouped by task; every row is a plain-language name, one line of help, and a control."""
 
-    def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
+    def __init__(self, config: AppConfig, parent: QWidget | None = None, models: tuple = ()) -> None:
+        """``models``: (name, what it is for, label holding its state, dialog to open) for each engine."""
         super().__init__(parent)
         self.config = config
+        self._models = models
         self.setWindowTitle("设置")
-        self.setMinimumSize(780, 580)
+        self.setMinimumSize(820, 620)
         self._build_ui()
         self._load_audio_devices()
         self.mark_clean()
@@ -1087,7 +1325,7 @@ class SettingsDialog(FormDialog):
         outer.addLayout(body, 1)
 
         nav = QVBoxLayout()
-        nav.setContentsMargins(12, 14, 12, 12)
+        nav.setContentsMargins(14, 18, 6, 14)
         nav.setSpacing(2)
         sheet = QFrame()
         sheet.setObjectName("Sheet")
@@ -1098,13 +1336,13 @@ class SettingsDialog(FormDialog):
         sl.addWidget(self.stack, 1)
         group = QButtonGroup(self)
         for i, (icon_name, text) in enumerate(
-            (("mic", "录音"), ("waveform", "识别"), ("file_text", "纪要与文件"), ("info", "关于"))
+            (("mic", "录音"), ("waveform", "识别"), ("file_text", "纪要与文件"), ("sparkle", "模型"), ("info", "关于"))
         ):
             tab = QPushButton(text)
             tab.setObjectName("SettingsTab")
             tab.setCheckable(True)
             tab.setAutoDefault(False)
-            tab.setIcon(icons.icon(icon_name, C["text2"], on=C["brand"]))
+            tab.setIcon(icons.icon(icon_name, C["ink"]))
             tab.setMinimumWidth(148)
             tab.clicked.connect(lambda _c=False, idx=i: self.stack.setCurrentIndex(idx))
             group.addButton(tab)
@@ -1132,7 +1370,31 @@ class SettingsDialog(FormDialog):
         self.my_name_edit.setFixedWidth(160)
         self._row(page, "我的称呼", "线上会议里，你的发言会用这个名字显示", self.my_name_edit)
         self.echo_cb = ToggleSwitch(cfg.echo_suppression)
-        self._row(page, "外放时减少回声", "没戴耳机时，避免对方的话被麦克风重复录一遍", self.echo_cb, last=True)
+        self._row(page, "外放时减少回声", "没戴耳机时，避免对方的话被麦克风重复录一遍", self.echo_cb)
+        self.hotkey_cb = ToggleSwitch(cfg.global_hotkeys_enabled)
+        self._row(
+            page,
+            "全局标重点 / 截屏快捷键",
+            "在全屏会议或看 PPT 时，也能直接按快捷键标记重点与抓屏",
+            self.hotkey_cb,
+        )
+        hk_box = QWidget()
+        hkl = QHBoxLayout(hk_box)
+        hkl.setContentsMargins(0, 0, 0, 0)
+        hkl.setSpacing(6)
+        self.hk_mark_edit = QLineEdit(cfg.hotkey_mark)
+        self.hk_mark_edit.setFixedWidth(122)
+        self.hk_mark_edit.setPlaceholderText("Ctrl+Alt+M")
+        self.hk_mark_edit.setToolTip("全局标重点快捷键")
+        self.hk_shot_edit = QLineEdit(cfg.hotkey_capture)
+        self.hk_shot_edit.setFixedWidth(122)
+        self.hk_shot_edit.setPlaceholderText("Ctrl+Alt+S")
+        self.hk_shot_edit.setToolTip("全局截屏锚点快捷键")
+        hkl.addWidget(QLabel("重点"))
+        hkl.addWidget(self.hk_mark_edit)
+        hkl.addWidget(QLabel("截屏"))
+        hkl.addWidget(self.hk_shot_edit)
+        self._row(page, "快捷键组合", "支持 Ctrl/Alt/Shift + 字母、数字或 F1~F12", hk_box, last=True)
         page.addStretch(1)
 
         # ---- 识别 ----
@@ -1184,6 +1446,29 @@ class SettingsDialog(FormDialog):
         self._row(page, "长会议检索时扩展同义词", "仅在本机 Ollama 可用时生效，可能稍慢", self.expand_cb)
         self.exp_tr_cb = ToggleSwitch(cfg.export_include_transcript)
         self._row(page, "导出时默认选中完整逐字稿", "放在 Word / Markdown 的附录里", self.exp_tr_cb)
+        self.docx_style_combo = QComboBox()
+        self.docx_style_combo.setFixedWidth(200)
+        self.docx_style_combo.addItem("极简科研风（黑白灰，推荐）", "minimal")
+        self.docx_style_combo.addItem("经典商务蓝（深蓝标题）", "classic")
+        self.docx_style_combo.setCurrentIndex(max(0, self.docx_style_combo.findData(cfg.docx_style)))
+        self._row(page, "Word 默认排版风格", "导出 .docx 时也可以按场临时切换", self.docx_style_combo)
+        self.keep_audio_combo = QComboBox()
+        self.keep_audio_combo.setFixedWidth(220)
+        for days, label in (
+            (0, "转写后立即删除（默认）"),
+            (7, "短期保留 7 天（压缩音频）"),
+            (14, "短期保留 14 天（压缩音频）"),
+            (30, "短期保留 30 天（压缩音频）"),
+        ):
+            self.keep_audio_combo.addItem(label, days)
+        k_idx = self.keep_audio_combo.findData(cfg.keep_audio_days)
+        self.keep_audio_combo.setCurrentIndex(k_idx if k_idx >= 0 else 0)
+        self._row(
+            page,
+            "压缩录音留存（用于核对原声）",
+            "默认关闭。开启后将保留约 14 MB/小时的本机压缩音频供点按回听，到期自动清理，也可单场随时清除",
+            self.keep_audio_combo,
+        )
         folder = QWidget()
         fl = QHBoxLayout(folder)
         fl.setContentsMargins(0, 0, 0, 0)
@@ -1196,9 +1481,44 @@ class SettingsDialog(FormDialog):
         data_btn.clicked.connect(self._browse_data_dir)
         fl.addWidget(self.data_dir_edit)
         fl.addWidget(data_btn)
-        self._row(page, "会议保存位置", "包括逐字稿、纪要版本、待办及声纹特征", folder)
+        self._row(page, "会议保存位置", "包括逐字稿、纪要版本、待办、声纹库与热词词典", folder)
+        backup_box = QWidget()
+        bl = QHBoxLayout(backup_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(8)
+        self.export_zip_btn = QPushButton("导出整份备份…")
+        self.export_zip_btn.setAutoDefault(False)
+        self.export_zip_btn.clicked.connect(self._export_backup_zip)
+        self.import_zip_btn = QPushButton("从备份恢复…")
+        self.import_zip_btn.setAutoDefault(False)
+        self.import_zip_btn.clicked.connect(self._import_backup_zip)
+        bl.addWidget(self.export_zip_btn)
+        bl.addWidget(self.import_zip_btn)
+        self._row(
+            page,
+            "数据备份与换机迁移",
+            "打包全部会议、截屏、声纹库、热词与自定义模板为 ZIP（不包含 API Key）",
+            backup_box,
+        )
         self.tray_cb = ToggleSwitch(cfg.minimize_to_tray)
         self._row(page, "关闭窗口后留在托盘", "从右下角图标随时开始录音", self.tray_cb, last=True)
+        page.addStretch(1)
+
+        # ---- 模型 ----
+        page = self._page("模型")
+        for i, (name, about, state, slot) in enumerate(self._models):
+            box = QWidget()
+            line = QHBoxLayout(box)
+            line.setContentsMargins(0, 0, 0, 0)
+            line.setSpacing(14)
+            now = QLabel(state.text())
+            now.setObjectName(state.objectName())
+            change = QPushButton("更改" if state.objectName() == "NavOk" else "去配置")
+            change.setAutoDefault(False)
+            change.clicked.connect(lambda _c=False, run=slot, src=state, dst=now: self._visit(run, src, dst))
+            line.addWidget(now)
+            line.addWidget(change)
+            self._row(page, name, about, box, last=i == len(self._models) - 1)
         page.addStretch(1)
 
         # ---- 关于 ----
@@ -1221,8 +1541,9 @@ class SettingsDialog(FormDialog):
         page.addLayout(about)
         self._group(page, "隐私")
         privacy = QLabel(
-            "录音在本机临时缓存，转写结束后清理。会议文件可能包含发言人声纹特征，只有勾选入库后才用于日后认人。"
-            "使用外部推理服务时，可能发送会议标题、逐字稿、纪要、热词和问答文字。录音不会上传。"
+            "录音默认在本机临时缓存，转写结束后立即清理（若手动开启短期留存，到期自动删除且支持随时清除）。"
+            "会议文件可能包含发言人声纹特征，只有勾选入库后才用于日后认人。云端 API Key 通过 Windows DPAPI 绑定当前账户加密保存。"
+            "使用外部推理服务时，可能发送会议标题、逐字稿、纪要、热词、会前背景和问答文字。录音与私人备注不会上传。"
         )
         privacy.setObjectName("DialogBody")
         privacy.setWordWrap(True)
@@ -1247,6 +1568,14 @@ class SettingsDialog(FormDialog):
         sl.addLayout(foot)
         polish_combos(self)
 
+    @staticmethod
+    def _visit(run, source: QLabel, shown: QLabel) -> None:
+        """Open an engine's own dialog, then read its state again."""
+        run()
+        shown.setText(source.text())
+        shown.setObjectName(source.objectName())
+        repolish(shown)
+
     def _load_audio_devices(self) -> None:
         mics, loopbacks, def_mic, def_lb = list_audio_devices()
         for combo, devices, default, saved, auto in (
@@ -1267,15 +1596,76 @@ class SettingsDialog(FormDialog):
         if chosen:
             self.data_dir_edit.setText(chosen)
 
+    def _export_backup_zip(self) -> None:
+        from datetime import datetime
+        from app.storage import MeetingStorage
+
+        default_name = f"会议纪要备份_{datetime.now().strftime('%Y%m%d_%H%M')}.zip"
+        out_path, _ = QFileDialog.getSaveFileName(
+            self, "导出整份数据备份", str(Path.home() / "Desktop" / default_name), "ZIP 压缩包 (*.zip)"
+        )
+        if not out_path:
+            return
+        try:
+            storage = MeetingStorage(self.data_dir_edit.text().strip() or self.config.data_dir)
+            extra = {
+                "voiceprints.json": self.config.voiceprints_path,
+                "glossary.json": self.config.glossary_path,
+                "custom_templates.json": self.config.custom_templates_path,
+            }
+            n_meetings, n_files = storage.export_backup_zip(out_path, extra_files=extra, include_audio=False)
+            inform(self, "备份导出完成", f"已导出 {n_meetings} 场会议与 {n_files} 个文件（不含 API Key 与录音）。")
+        except Exception as exc:
+            inform(self, "导出备份失败", str(exc), kind="warn")
+
+    def _import_backup_zip(self) -> None:
+        from app.storage import MeetingStorage
+
+        src_path, _ = QFileDialog.getOpenFileName(self, "选择备份 ZIP 文件", "", "ZIP 压缩包 (*.zip)")
+        if not src_path:
+            return
+        try:
+            storage = MeetingStorage(self.data_dir_edit.text().strip() or self.config.data_dir)
+            extra = {
+                "voiceprints.json": self.config.voiceprints_path,
+                "glossary.json": self.config.glossary_path,
+                "custom_templates.json": self.config.custom_templates_path,
+            }
+            stats = storage.import_backup_zip(src_path, extra_targets=extra)
+            self._backup_imported = True
+            inform(
+                self,
+                "备份恢复完成",
+                f"新增 {stats['meetings_added']} 场会议，跳过已存在 {stats['meetings_skipped']} 场，"
+                f"同步共享词库/配置 {stats['shared_restored']} 项。",
+            )
+        except Exception as exc:
+            inform(self, "恢复备份失败", str(exc), kind="warn")
+
     def form_state(self) -> tuple:
-        toggles = (self.echo_cb, self.live_cb, self.diar_cb, self.diar_mic_cb, self.auto_sum_cb, self.expand_cb, self.exp_tr_cb, self.tray_cb)
+        toggles = (
+            self.echo_cb,
+            self.hotkey_cb,
+            self.live_cb,
+            self.diar_cb,
+            self.diar_mic_cb,
+            self.auto_sum_cb,
+            self.expand_cb,
+            self.exp_tr_cb,
+            self.tray_cb,
+        )
         spins = (self.spk_spin, self.thresh_spin, self.vp_match_spin, self.threads_spin)
         return (
-            *(c.currentData() for c in (self.mic_combo, self.lb_combo, self.lang_combo)),
+            *(
+                c.currentData()
+                for c in (self.mic_combo, self.lb_combo, self.lang_combo, self.docx_style_combo, self.keep_audio_combo)
+            ),
             *(t.isChecked() for t in toggles),
             *(round(float(x.value()), 3) for x in spins),
             self.my_name_edit.text().strip(),
             self.data_dir_edit.text().strip(),
+            self.hk_mark_edit.text().strip(),
+            self.hk_shot_edit.text().strip(),
         )
 
     def save_form(self) -> None:
@@ -1286,6 +1676,9 @@ class SettingsDialog(FormDialog):
         self.config.loopback_device_index = int(self.lb_combo.currentData())
         self.config.my_speaker_name = self.my_name_edit.text().strip() or "我"
         self.config.echo_suppression = self.echo_cb.isChecked()
+        self.config.global_hotkeys_enabled = self.hotkey_cb.isChecked()
+        self.config.hotkey_mark = self.hk_mark_edit.text().strip() or "Ctrl+Alt+M"
+        self.config.hotkey_capture = self.hk_shot_edit.text().strip() or "Ctrl+Alt+S"
         self.config.live_transcribe = self.live_cb.isChecked()
         self.config.asr_language = str(self.lang_combo.currentData())
         self.config.enable_diarization = self.diar_cb.isChecked()
@@ -1298,6 +1691,8 @@ class SettingsDialog(FormDialog):
         self.config.auto_summarize_after_transcribe = self.auto_sum_cb.isChecked()
         self.config.expand_local_search = self.expand_cb.isChecked()
         self.config.export_include_transcript = self.exp_tr_cb.isChecked()
+        self.config.docx_style = str(self.docx_style_combo.currentData() or "minimal")
+        self.config.keep_audio_days = int(self.keep_audio_combo.currentData() or 0)
         self.config.minimize_to_tray = self.tray_cb.isChecked()
         self.config.save()
         self.accept()

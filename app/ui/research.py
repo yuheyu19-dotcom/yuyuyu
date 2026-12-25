@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from PySide6.QtCore import Qt, QSize, QRect
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtCore import Qt, QRectF, QSize, QRect
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QStyle,
     QStyledItemDelegate,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -24,7 +25,7 @@ from app.models import format_timestamp
 from app.ui.components import ElidedLabel
 from app.ui.feedback import AppDialog, inform
 from app.ui.review import button
-from app.ui.styles import C, FONT_FAMILY
+from app.ui.styles import C, EMPHASIS, font as ui_font
 
 REGULAR_QUESTIONS = (
     ("待办和负责人", "列出所有待办事项、负责人和截止时间"),
@@ -126,31 +127,38 @@ class TurnDelegate(QStyledItemDelegate):
     """A short, selectable excerpt. The adjoining transcript always holds the entire turn."""
 
     def sizeHint(self, option, index):
-        return QSize(160, 91)
+        text = (index.data(Qt.UserRole + 1) or ("", "", ""))[2]
+        font = ui_font(14)
+        view = self.parent()
+        room = max(1, view.viewport().width() - 28) if view is not None else 400
+        return QSize(160, 68 if QFontMetrics(font).horizontalAdvance(text) <= room else 90)
 
     def paint(self, p, option, index):
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
-        r = option.rect.adjusted(0, 2, 0, -2)
+        r = option.rect
         chosen = bool(option.state & QStyle.State_Selected)
         hover = bool(option.state & QStyle.State_MouseOver)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(C["brand_soft" if chosen else ("well" if hover else "surface2")]))
-        p.drawRoundedRect(r, 10, 10)
+        if chosen or hover:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(C["press" if chosen else "well"]))
+            p.drawRoundedRect(QRectF(r).adjusted(0, 1, 0, -1), 12, 12)
+        elif index.row():
+            p.fillRect(QRectF(r.left() + 13, r.top(), r.width() - 13, 1), QColor(C["border"]))
         name, clock, text = index.data(Qt.UserRole + 1)
-        font = QFont(FONT_FAMILY)
-        font.setPixelSize(13)
-        font.setBold(True)
+        font = ui_font(13, EMPHASIS)
         p.setFont(font)
-        p.setPen(QColor(C["brand_text"]))
+        p.setPen(QColor(C["ink"]))
         fm = QFontMetrics(font)
         p.drawText(
             QRect(r.left() + 13, r.top() + 9, r.width() - 109, 20),
             Qt.AlignLeft | Qt.AlignVCenter,
             fm.elidedText(name, Qt.ElideRight, max(1, r.width() - 109)),
         )
+        p.setFont(ui_font(12))
+        p.setPen(QColor(C["text3"]))
         p.drawText(QRect(r.right() - 96, r.top() + 9, 83, 20), Qt.AlignRight | Qt.AlignVCenter, clock)
-        font.setBold(False)
+        font = ui_font(14)
         p.setFont(font)
         p.setPen(QColor(C["body"]))
         fm = QFontMetrics(font)
@@ -173,7 +181,7 @@ class ResearchActions:
     def _group_page(self):
         page = QWidget()
         v = QVBoxLayout(page)
-        v.setContentsMargins(20, 16, 20, 14)
+        v.setContentsMargins(30, 8, 24, 18)
         v.setSpacing(10)
         h = QHBoxLayout()
         self.group_name = ElidedLabel("")
@@ -181,7 +189,10 @@ class ResearchActions:
         self.group_name.setObjectName("ResearchTitle")
         h.addWidget(self.group_name, 1)
         self.prior_btn = button("上次待办", self._previous_group)
-        self.prior_btn.setToolTip("只在本机查看同一课题上一次组会的待办，不会并入当前模型请求")
+        self.prior_btn.setToolTip("只在本机查看同一课题上一次组会的待办，并支持一键结转到本次组会")
+        self.project_btn = button("课题总览", self._project_workspace, icon="layers")
+        self.project_btn.setToolTip("查看同一课题全部组会历程、跨场待办和待验证想法台账")
+        h.addWidget(self.project_btn)
         h.addWidget(self.prior_btn)
         v.addLayout(h)
         self.mentor_summary = ElidedLabel("")
@@ -190,7 +201,7 @@ class ResearchActions:
         v.addWidget(self.mentor_summary)
         row = QHBoxLayout()
         self.quote_mode = QComboBox()
-        self.quote_mode.addItems(["导师发言", "会中标记", "全部发言"])
+        self.quote_mode.addItems(["导师发言", "会中标记", "全部发言", "待验证想法"])
         self.quote_mode.setAccessibleName("筛选组会发言")
         self.quote_search = QLineEdit()
         self.quote_search.setClearButtonEnabled(True)
@@ -199,8 +210,9 @@ class ResearchActions:
         row.addWidget(self.quote_search, 1)
         v.addLayout(row)
         self.quotes = QListWidget()
+        self.quotes.setObjectName("PlainList")
         self.quotes.setItemDelegate(TurnDelegate(self.quotes))
-        self.quotes.setUniformItemSizes(True)
+        self.quotes.setResizeMode(QListWidget.Adjust)
         self.quotes.setMouseTracking(True)
         self.quotes.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.quotes.setAccessibleName("本场组会原话")
@@ -283,6 +295,7 @@ class ResearchActions:
         self.research_btn.setVisible(on)
         self.research_btn.setText("组会设置" if r.advisor_keys() else "指定导师")
         self.right_tabs.setTabVisible(3, on)
+        self.doc_toolbar.fit()
         for chip, (title, question) in zip(self.qa_chips, LAB_QUESTIONS if on else REGULAR_QUESTIONS):
             chip.setText(title)
             chip.setToolTip(question)
@@ -290,7 +303,9 @@ class ResearchActions:
             self.quotes.clear()
             return
         self.group_name.setText(r.project or "未填写课题")
-        self.prior_btn.setEnabled(bool(r.project.strip()))
+        has_proj = bool(r.project.strip())
+        self.prior_btn.setEnabled(has_proj)
+        self.project_btn.setEnabled(has_proj)
         names = "、".join(r.advisor_names())
         self.mentor_summary.setText("导师  ·  " + names if names else "暂未指定导师，可在上方选择本场发言人")
         if getattr(self, "_quoted_record", None) != r.meeting_id:
@@ -314,9 +329,16 @@ class ResearchActions:
         advisors = r.advisor_keys()
         marked = {review.nearest(r, t) for t in r.markers} if mode == 1 else set()
         for i, seg in enumerate(r.segments):
-            if (mode == 0 and seg.speaker not in advisors) or (mode == 1 and i not in marked):
+            if mode == 0 and seg.speaker not in advisors:
+                continue
+            if mode == 1 and i not in marked:
+                continue
+            if mode == 3 and "idea" not in research.classify(r, i):
                 continue
             name = r.resolved_speaker(seg.speaker)
+            if mode == 3:
+                st = r.idea_statuses.get(str(i), "待验证")
+                name = f"{name} · {st}"
             text = " ".join(seg.text.split())
             if query and query not in (name + " " + text).casefold():
                 continue
@@ -412,11 +434,203 @@ class ResearchActions:
             lst.addItem("上次组会没有记录待办。")
         v.addWidget(lst, 1)
         row = QHBoxLayout()
+        carry_btn = button("结转未完成待办到本次", lambda: _carry(), icon="plus")
+        carry_btn.setEnabled(left > 0)
+        row.addWidget(carry_btn)
         row.addStretch()
         row.addWidget(button("返回本次组会", d.reject))
         row.addWidget(button("打开上次组会", d.accept, True))
         v.addLayout(row)
+
+        def _carry():
+            added = research.carry_over_tasks(r, old)
+            if added:
+                self._persist(r)
+                self._tasks()
+                self._reload_history(r.meeting_id)
+                self.right_tabs.setCurrentIndex(2)
+                self.toast.notify(f"已从上次组会结转 {added} 项未完成待办")
+            else:
+                self.toast.notify("上次组会的未完成待办都已在本次清单中", kind="info")
+            d.reject()
+
         if d.exec():
             self._open_meeting(old.meeting_id)
             self.right_tabs.setCurrentIndex(2)
+        d.deleteLater()
+
+    def _project_workspace(self):
+        """Cross-meeting project view: session timeline, open tasks, and hypothesis validation tracker."""
+        r = self.current_record
+        if not r or self._is_processing() or not r.is_research or not r.project.strip():
+            return
+        if self._pending_saves and not self._retry_pending():
+            return
+        try:
+            all_records = self.storage.list_meetings()
+        except OSError as exc:
+            inform(self, "无法读取课题历史", str(exc), kind="warn")
+            return
+        sessions = research.project_meetings(r.project, all_records)
+        if not sessions:
+            inform(self, "暂无课题记录", "完成归档的同名课题组会会汇总在这里。")
+            return
+        rec_map = {m.meeting_id: m for m in sessions}
+
+        d = AppDialog(self)
+        d.setWindowTitle(f"课题总览 · {r.project}")
+        d.resize(740, 560)
+        v = QVBoxLayout(d)
+        v.setContentsMargins(22, 20, 22, 20)
+        v.setSpacing(10)
+        v.addWidget(label(r.project, "ResearchTitle"))
+        total_open = sum(1 for m in sessions for t in m.tasks if not t.get("done"))
+        ideas = research.project_ideas(r.project, all_records)
+        pending_ideas = sum(1 for x in ideas if x["status"] == "待验证")
+        v.addWidget(
+            label(
+                f"共 {len(sessions)} 场已归档组会    ·    {total_open} 项未完成待办    ·    {pending_ideas} 条待验证想法/问题"
+            )
+        )
+
+        tabs = QTabWidget()
+
+        # Tab 1: Tasks across the project
+        tab_tasks = QWidget()
+        tv = QVBoxLayout(tab_tasks)
+        tv.setContentsMargins(0, 10, 0, 0)
+        task_lst = QListWidget()
+        task_entries: list[tuple[str, int]] = []
+        for m in sessions:
+            if not m.tasks_initialized and m.minutes_markdown:
+                review.merge_tasks(m)
+            for ti, t in enumerate(m.tasks):
+                it = QListWidgetItem(
+                    f"{t['text']}    ·    {t.get('owner') or '待认领'} · {t.get('due') or '时间待定'}\n"
+                    f"{m.created_at[:10]}  ·  {m.title}"
+                )
+                it.setCheckState(Qt.Checked if t.get("done") else Qt.Unchecked)
+                it.setData(Qt.UserRole, (m.meeting_id, ti))
+                it.setSizeHint(QSize(0, 54))
+                task_lst.addItem(it)
+                task_entries.append((m.meeting_id, ti))
+        if not task_entries:
+            empty = QListWidgetItem("该课题下暂无待办记录。")
+            empty.setFlags(Qt.NoItemFlags)
+            task_lst.addItem(empty)
+
+        def on_task_toggle(item):
+            payload = item.data(Qt.UserRole)
+            if not payload:
+                return
+            mid, ti = payload
+            target = rec_map.get(mid)
+            if not target or not (0 <= ti < len(target.tasks)):
+                return
+            done = item.checkState() == Qt.Checked
+            target.tasks[ti]["done"] = done
+            self.storage.save_meeting(target)
+            if self.current_record and self.current_record.meeting_id == mid:
+                if 0 <= ti < len(self.current_record.tasks):
+                    self.current_record.tasks[ti]["done"] = done
+                self._tasks()
+            self._reload_history(self.current_record.meeting_id if self.current_record else None)
+
+        task_lst.itemChanged.connect(on_task_toggle)
+        tv.addWidget(task_lst, 1)
+        tfoot = QHBoxLayout()
+        carry_all_btn = button("结转他场未完成待办到本次", lambda: _carry_from_project(), icon="plus")
+        tfoot.addWidget(carry_all_btn)
+        tfoot.addStretch()
+        tv.addLayout(tfoot)
+
+        def _carry_from_project():
+            added = 0
+            for m in sessions:
+                if m.meeting_id != r.meeting_id:
+                    added += research.carry_over_tasks(r, m)
+            if added:
+                self._persist(r)
+                self._tasks()
+                self._reload_history(r.meeting_id)
+                self.right_tabs.setCurrentIndex(2)
+                self.toast.notify(f"已从课题历史结转 {added} 项未完成待办")
+            else:
+                self.toast.notify("没有需要结转的新待办", kind="info")
+
+        tabs.addTab(tab_tasks, "课题待办")
+
+        # Tab 2: Hypotheses & problems backlog
+        tab_ideas = QWidget()
+        iv = QVBoxLayout(tab_ideas)
+        iv.setContentsMargins(0, 10, 0, 0)
+        idea_lst = QListWidget()
+        for entry in ideas:
+            it = QListWidgetItem(
+                f"[{entry['status']}]  {entry['kind']}  ·  {entry['speaker']}  ({entry['created_at'][:10]} {format_timestamp(entry['time'])})\n"
+                f"{entry['text']}"
+            )
+            it.setData(Qt.UserRole, entry)
+            it.setToolTip(entry["text"])
+            it.setSizeHint(QSize(0, 58))
+            idea_lst.addItem(it)
+        if not ideas:
+            empty = QListWidgetItem("暂未检测到该课题的待验证想法或实验问题。")
+            empty.setFlags(Qt.NoItemFlags)
+            idea_lst.addItem(empty)
+        iv.addWidget(idea_lst, 1)
+
+        ifoot = QHBoxLayout()
+        status_combo = QComboBox()
+        status_combo.addItems(["待验证", "已验证", "暂缓"])
+        apply_st = button("更新状态", lambda: _set_idea_status(), True)
+        jump_idea = button("跳转原话", lambda: _jump_to_idea())
+        ifoot.addWidget(label("选中条目状态："))
+        ifoot.addWidget(status_combo)
+        ifoot.addWidget(apply_st)
+        ifoot.addStretch()
+        ifoot.addWidget(jump_idea)
+        iv.addLayout(ifoot)
+
+        jump_target: dict = {}
+
+        def _set_idea_status():
+            it = idea_lst.currentItem()
+            entry = it.data(Qt.UserRole) if it else None
+            if not entry:
+                return
+            st = status_combo.currentText()
+            entry["status"] = st
+            target = rec_map.get(entry["meeting_id"])
+            if target:
+                target.idea_statuses[str(entry["seg_index"])] = st
+                self.storage.save_meeting(target)
+                if self.current_record and self.current_record.meeting_id == target.meeting_id:
+                    self.current_record.idea_statuses[str(entry["seg_index"])] = st
+                    self._fill_quotes()
+            it.setText(
+                f"[{st}]  {entry['kind']}  ·  {entry['speaker']}  ({entry['created_at'][:10]} {format_timestamp(entry['time'])})\n"
+                f"{entry['text']}"
+            )
+
+        def _jump_to_idea():
+            it = idea_lst.currentItem()
+            entry = it.data(Qt.UserRole) if it else None
+            if entry:
+                jump_target["meeting_id"] = entry["meeting_id"]
+                jump_target["time"] = entry["time"]
+                d.accept()
+
+        idea_lst.itemDoubleClicked.connect(lambda _it: _jump_to_idea())
+        tabs.addTab(tab_ideas, "想法与问题台账")
+
+        v.addWidget(tabs, 1)
+        foot = QHBoxLayout()
+        foot.addStretch()
+        foot.addWidget(button("关闭", d.reject))
+        v.addLayout(foot)
+
+        if d.exec() and jump_target:
+            self._open_meeting(jump_target["meeting_id"])
+            self._jump(jump_target["time"])
         d.deleteLater()

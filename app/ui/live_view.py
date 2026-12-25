@@ -1,20 +1,32 @@
-"""Live caption view and recording waveform."""
+"""Live captions, and the voices of the running recording as two threads of light."""
 
 from __future__ import annotations
 
+import math
+import random
 from bisect import bisect_right
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
 from PySide6.QtCore import QEasingCurve, QPointF, QRectF, Qt, QTimer, QVariantAnimation
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QTextCharFormat, QTextLayout, QTextOption
+from PySide6.QtGui import (
+    QColor,
+    QFontMetricsF,
+    QLinearGradient,
+    QPainter,
+    QPixmap,
+    QRadialGradient,
+    QTextCharFormat,
+    QTextLayout,
+    QTextOption,
+)
 from PySide6.QtWidgets import QAbstractScrollArea, QFrame, QPushButton, QWidget
 
 from app.live_transcriber import LiveUtterance
 from app.models import format_timestamp
-from app.ui import icons
+from app.ui import art, icons
 from app.ui.components import avatar_letter
-from app.ui.styles import C, FONT_FAMILY, SELF_COLOR, SPEAKER_COLORS
+from app.ui.styles import C, EMPHASIS, SELF_COLOR, SPEAKER_COLORS, font, is_dark, speaker_tint
 
 _AVATAR = 34
 _GUTTER = 14
@@ -33,13 +45,6 @@ class _Paragraph:
     end: float
     done: str = ""
     partial: str = ""
-
-
-def _font(px: int, bold: bool = False) -> QFont:
-    f = QFont(FONT_FAMILY)
-    f.setPixelSize(px)
-    f.setBold(bold)
-    return f
 
 
 class CaptionView(QAbstractScrollArea):
@@ -75,7 +80,7 @@ class CaptionView(QAbstractScrollArea):
 
         self._latest_btn = QPushButton("回到最新", self.viewport())
         self._latest_btn.setObjectName("ChipBtn")
-        self._latest_btn.setIcon(icons.icon("arrow_down", C["brand_text"]))
+        self._latest_btn.setIcon(icons.icon("arrow_down", C["text2"]))
         self._latest_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._latest_btn.clicked.connect(self.follow_latest)
         self._latest_btn.hide()
@@ -144,7 +149,7 @@ class CaptionView(QAbstractScrollArea):
         for p in paras:
             if p.speaker and p.speaker not in self._colors:
                 used = len(self._colors) - (1 if self._me in self._colors else 0)
-                self._colors[p.speaker] = SPEAKER_COLORS[used % len(SPEAKER_COLORS)]
+                self._colors[p.speaker] = SPEAKER_COLORS[(used + 1) % len(SPEAKER_COLORS)]  # the first hue is mine
         self._relayout()
 
     # -- layout ---------------------------------------------------------------
@@ -159,7 +164,7 @@ class CaptionView(QAbstractScrollArea):
         if hit is not None:
             self._layouts.move_to_end(key)
             return hit
-        lay = QTextLayout(p.done + p.partial, _font(_TEXT_PX))
+        lay = QTextLayout(p.done + p.partial, font(_TEXT_PX))
         opt = QTextOption()
         opt.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         lay.setTextOption(opt)
@@ -279,23 +284,22 @@ class CaptionView(QAbstractScrollArea):
                 break
             lay, _ = self._layout_for(para, text_w)
             known = bool(para.speaker)
-            fg, bg = self._colors.get(para.speaker, (C["text3"], C["well"]))
+            fg, bg = speaker_tint(self._colors[para.speaker]) if para.speaker in self._colors else (C["text3"], C["well"])
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(bg))
             circle = QRectF(left, y + 1, _AVATAR, _AVATAR)
             p.drawEllipse(circle)
             p.setPen(QColor(fg))
-            p.setFont(_font(14, True))
+            p.setFont(font(14, EMPHASIS))
             p.drawText(circle, int(Qt.AlignmentFlag.AlignCenter), avatar_letter(para.speaker) if known else "…")
+            p.setPen(QColor(C["ink" if known else "text3"]))
 
-            name_font = _font(13, True)
+            name_font = font(14, EMPHASIS)
             p.setFont(name_font)
             name = para.speaker if known else "正在识别发言人"
-            if QColor(C["surface"]).lightness() < 100:
-                p.setPen(QColor(bg).lighter(110))
             p.drawText(QPointF(text_x, y + 14), name)
-            p.setFont(_font(12))
-            p.setPen(QColor(C["faint"]))
+            p.setFont(font(12))
+            p.setPen(QColor(C["text3"]))
             p.drawText(QPointF(text_x + QFontMetricsF(name_font).horizontalAdvance(name) + 10, y + 14),
                        format_timestamp(para.start))
 
@@ -310,31 +314,58 @@ class CaptionView(QAbstractScrollArea):
     def _paint_hint(self, p: QPainter) -> None:
         r = QRectF(self.viewport().rect())
         title, body = self._hint
-        p.setFont(_font(20, True))
-        p.setPen(QColor(C["text2"]))
+        p.setFont(font(24, EMPHASIS, display=True))
+        p.setPen(QColor(C["ink"]))
         p.drawText(QRectF(r.left(), r.center().y() - 40, r.width(), 30), int(Qt.AlignmentFlag.AlignCenter), title)
-        p.setFont(_font(14))
-        p.setPen(QColor(C["text3"]))
-        p.drawText(QRectF(r.left(), r.center().y() - 2, r.width(), 24), int(Qt.AlignmentFlag.AlignCenter), body)
+        p.setFont(font(15))
+        p.setPen(QColor(C["text2"]))
+        p.drawText(QRectF(r.left(), r.center().y() + 2, r.width(), 24), int(Qt.AlignmentFlag.AlignCenter), body)
+
+
+def _spark(rgb: tuple[int, int, int], size: float, dpr: float) -> QPixmap:
+    """One point of light: a hot core that falls off quickly."""
+    px = max(2, round(size * dpr))
+    pm = QPixmap(px, px)
+    pm.fill(Qt.GlobalColor.transparent)
+    g = QRadialGradient(px / 2, px / 2, px / 2)
+    for at, alpha in ((0, 1.0), (.22, .72), (.5, .16), (1, 0)):
+        c = QColor(*rgb)
+        c.setAlphaF(alpha)
+        g.setColorAt(at, c)
+    p = QPainter(pm)
+    p.fillRect(0, 0, px, px, g)
+    p.end()
+    pm.setDevicePixelRatio(dpr)
+    return pm
 
 
 class WaveView(QWidget):
-    """Scrolling voice history: microphone rises above the center line, computer audio hangs below."""
+    """What is being recorded right now: one thread for the microphone, one for the computer.
 
-    _BAR, _SPACE = 3.0, 2.0
+    A thread stays thin in silence and bursts open with the voice, like in the picture of the finished meeting.
+    New sound enters on the right; only that sliver is painted, the rest of the strip just moves along.
+    """
+
+    _STEP = 4  # logical px per reading
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumWidth(120)
-        self.setFixedHeight(52)
+        self.setFixedHeight(128)
         self._mode = "dual"
-        self._levels: deque[tuple[float, float]] = deque(maxlen=600)
+        self._levels: deque[tuple[float, float]] = deque(maxlen=900)
         self._paused = False
+        self._tick = 0
+        self._strip: QPixmap | None = None
+        self._look: tuple | None = None
+        self._sparks: list[tuple[QPixmap, QPixmap]] = []
 
     def reset(self, mode: str) -> None:
         self._mode = mode
         self._paused = False
         self._levels.clear()
+        self._tick = 0
+        self._strip = None
         self.update()
 
     def set_paused(self, paused: bool) -> None:
@@ -343,44 +374,73 @@ class WaveView(QWidget):
 
     def push(self, mic: float, system: float) -> None:
         self._levels.append((max(0.0, min(1.0, mic)), max(0.0, min(1.0, system))))
+        self._tick += 1
+        if self._strip is not None:
+            shift = round(self._STEP * self._strip.devicePixelRatio())
+            self._strip.scroll(-shift, 0, self._strip.rect())
+            p = QPainter(self._strip)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+            p.fillRect(QRectF(self._strip.deviceIndependentSize().width() - self._STEP * 4, 0, self._STEP * 4,
+                              self.height()), Qt.GlobalColor.transparent)
+            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            for back in range(6):  # sparks are wider than one step, so repaint the last few readings
+                self._column(p, back)
+            p.end()
         self.update()
 
-    def paintEvent(self, event) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
-        labels = {"dual": ("麦克风", "电脑"), "mic": ("麦克风", ""), "system": ("电脑", "")}[self._mode]
-        dual = self._mode == "dual"
-        mid = self.height() / 2
-        p.setFont(_font(11))
-        p.setPen(QColor(C["text3"]))
-        x0 = 42.0
-        if dual:
-            p.drawText(QRectF(0, 4, x0, mid - 4), int(Qt.AlignmentFlag.AlignVCenter), labels[0])
-            p.drawText(QRectF(0, mid, x0, mid - 4), int(Qt.AlignmentFlag.AlignVCenter), labels[1])
-        else:
-            p.drawText(QRectF(0, 0, x0, self.height()), int(Qt.AlignmentFlag.AlignVCenter), labels[0])
+    def _column(self, p: QPainter, back: int) -> None:
+        """One reading, ``back`` steps before the newest."""
+        tick = self._tick - back
+        levels = self._levels[-1 - back] if back < len(self._levels) else (0.0, 0.0)
+        x = self._strip.deviceIndependentSize().width() - self._STEP * (back + 4)
+        h = self.height()
+        shown = {"dual": (0, 1), "mic": (0,), "system": (1,)}[self._mode]
+        for voice in shown:
+            level = levels[voice] ** .55 if levels[voice] > .004 else 0.0
+            sway = math.sin(tick * .021 + voice * 2.1) * h * .10 + math.sin(tick * .0093 + voice) * h * .06
+            mid = h * (.5 + (.0 if len(shown) == 1 else (-.12, .12)[voice])) + sway
+            small, large = self._sparks[voice]
+            rng = random.Random(tick * 31 + voice)
+            for _ in range(2):
+                p.setOpacity(.35 + .4 * level)
+                at = QPointF(x + rng.random() * self._STEP, mid + rng.gauss(0, 1.3))
+                p.drawPixmap(at - QPointF(2.5, 2.5), small)
+            for _ in range(int(level * 9 + .5)):
+                k = rng.uniform(-1, 1)
+                p.setOpacity(min(1.0, .3 + .7 * rng.random()))
+                at = QPointF(x + rng.random() * self._STEP, mid + k * level * h * .40)
+                if rng.random() < .22:
+                    p.drawPixmap(at - QPointF(6, 6), large)
+                else:
+                    p.drawPixmap(at - QPointF(2.5, 2.5), small)
+        p.setOpacity(1)
 
-        step = self._BAR + self._SPACE
-        count = max(1, int((self.width() - x0) / step))
-        recent = list(self._levels)[-count:]
-        strong = QColor(C["faint"] if self._paused else C["red"])
-        soft = QColor(C["border2"] if self._paused else "#F0A39B")
-        idle = QColor(C["border"])
-        half = mid - 3
-        p.setPen(Qt.PenStyle.NoPen)
-        for i in range(count):
-            x = x0 + i * step
-            k = i - (count - len(recent))
-            mic, system = recent[k] if k >= 0 else (0.0, 0.0)
-            if dual:
-                up, down = max(1.0, half * mic ** 0.55), max(1.0, half * system ** 0.55)
-                p.setBrush(strong if mic > 0.02 else idle)
-                p.drawRoundedRect(QRectF(x, mid - 0.5 - up, self._BAR, up), 1.2, 1.2)
-                p.setBrush(soft if system > 0.02 else idle)
-                p.drawRoundedRect(QRectF(x, mid + 0.5, self._BAR, down), 1.2, 1.2)
-            else:
-                level = system if self._mode == "system" else mic
-                h = max(1.0, half * level ** 0.55)
-                p.setBrush(strong if level > 0.02 else idle)
-                p.drawRoundedRect(QRectF(x, mid - h, self._BAR, h * 2), 1.4, 1.4)
+    def _repaint_strip(self, look: tuple) -> None:
+        dpr = max(1.0, self.devicePixelRatioF())
+        side = 0 if is_dark() else 1
+        self._sparks = [(_spark(art.HUES[i][side], 5, dpr), _spark(art.HUES[i][side], 12, dpr)) for i in (0, 1)]
+        self._strip = QPixmap(round(self.width() * dpr), round(self.height() * dpr))
+        self._strip.setDevicePixelRatio(dpr)
+        self._strip.fill(Qt.GlobalColor.transparent)
+        p = QPainter(self._strip)
+        for back in range(self.width() // self._STEP + 1, -1, -1):
+            self._column(p, back)
+        p.end()
+        self._look = look
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        look = (self.width(), self.height(), self.devicePixelRatioF(), is_dark())
+        if self._strip is None or self._look != look:
+            self._repaint_strip(look)
+        p = QPainter(self)
+        p.setOpacity(.35 if self._paused else 1.0)
+        p.drawPixmap(0, 0, self._strip)
+        p.setOpacity(1.0)
+        solid, clear = QColor(C["surface"]), QColor(C["surface"])
+        clear.setAlpha(0)
+        for x0, x1 in ((0, 150), (self.width(), self.width() - 60)):  # both ends dissolve into the page
+            fade = QLinearGradient(x0, 0, x1, 0)
+            fade.setColorAt(0, solid)
+            fade.setColorAt(1, clear)
+            p.fillRect(QRectF(min(x0, x1), 0, abs(x1 - x0), self.height()), fade)
         p.end()

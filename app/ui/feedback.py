@@ -21,14 +21,19 @@ from PySide6.QtWidgets import (
 )
 
 from app.ui import icons
-from app.ui.styles import C, tint_title_bar
+from app.ui.styles import C, emphasize, finish, tint_title_bar
 
 
 class AppDialog(QDialog):
     """QDialog whose native title bar matches the app."""
 
+    _finished = False
+
     def showEvent(self, event) -> None:  # noqa: N802
         tint_title_bar(self)
+        if not self._finished:
+            self._finished = True
+            finish(self)
         super().showEvent(event)
 
 
@@ -69,7 +74,7 @@ class ToggleSwitch(QCheckBox):
     def __init__(self, checked: bool = False, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(40, 24)
+        self.setFixedSize(42, 25)
         self.setChecked(checked)
         self._pos = 1.0 if checked else 0.0
         self._anim = QVariantAnimation(self)
@@ -89,7 +94,7 @@ class ToggleSwitch(QCheckBox):
         self.update()
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(40, 24)
+        return QSize(42, 25)
 
     def hitButton(self, pos) -> bool:  # noqa: N802
         return self.rect().contains(pos)
@@ -97,20 +102,20 @@ class ToggleSwitch(QCheckBox):
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        off, on = QColor("#C3CBD0"), QColor(C["brand"])
+        off, on = QColor(C["scroll"]), QColor(C["brand"])
         t = self._pos
-        mix = QColor(*(int(a + (b - a) * t) for a, b in zip(off.getRgb()[:3], on.getRgb()[:3])))
+        mix = QColor(*(int(a + (b - a) * t) for a, b in zip(off.getRgb(), on.getRgb())))
         if not self.isEnabled():
             mix.setAlphaF(0.45)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(mix)
-        p.drawRoundedRect(QRectF(1, 2, 38, 20), 10, 10)
-        p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(4 + 18 * t, 5, 14, 14))
+        p.drawRoundedRect(QRectF(0, 0, 42, 25), 12.5, 12.5)
+        p.setBrush(QColor(C["onact"]) if t > .5 else QColor("#FFFFFF"))
+        p.drawEllipse(QRectF(2 + 17 * t, 2, 21, 21))
         if self.hasFocus():
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QColor(C["brand_line"]))
-            p.drawRoundedRect(QRectF(0.5, 1.5, 39, 21), 10.5, 10.5)
+            p.setPen(QColor(C["text3"]))
+            p.drawRoundedRect(QRectF(0.5, 0.5, 41, 24), 12, 12)
         p.end()
 
 
@@ -122,19 +127,14 @@ class Toast(QFrame):
         self._host = host
         self._inset = left_inset  # center over the content, not under the sidebar
         self.setObjectName("Toast")
-        self.setStyleSheet(
-            f"QFrame#Toast {{ background: {C['toast']}; border-radius: 11px; }}"
-            "QFrame#Toast QLabel { color: #FFFFFF; font-size: 13px; }"
-            "QFrame#Toast QPushButton { background: transparent; border: none; color: #7FD6C8; font-weight: 700;"
-            " padding: 2px 4px; min-height: 0; }"
-            "QFrame#Toast QPushButton:hover { color: #FFFFFF; }"
-        )
+        self._dress()
         row = QHBoxLayout(self)
-        row.setContentsMargins(16, 11, 16, 11)
+        row.setContentsMargins(18, 0, 18, 0)
         row.setSpacing(10)
         self._icon = QLabel()
         self._text = QLabel()
         self._action = QPushButton()
+        emphasize(self._action)
         self._action.setCursor(Qt.CursorShape.PointingHandCursor)
         self._slot: Callable[[], None] | None = None
         self._action.clicked.connect(self._run_action)
@@ -153,11 +153,25 @@ class Toast(QFrame):
         host.installEventFilter(self)
         self.hide()
 
+    def _dress(self) -> None:
+        self.setStyleSheet(
+            f"QFrame#Toast {{ background: {C['toast']}; border-radius: 21px; min-height: 42px; max-height: 42px; }}"
+            "QFrame#Toast QLabel { color: #F5F5F7; font-size: 14px; }"
+            "QFrame#Toast QPushButton { background: transparent; border: none; border-radius: 0; color: #FFFFFF;"
+            " padding: 2px 4px; min-height: 0; text-decoration: underline; }"
+        )
+
+    def set_inset(self, left_inset: int) -> None:
+        self._inset = left_inset
+        if self.isVisible():
+            self._place()
+
     def message(self) -> str:
         return self._text.text() if self.isVisibleTo(self._host) else ""
 
     def notify(self, text: str, kind: str = "ok", action: str = "", slot: Callable[[], None] | None = None) -> None:
-        glyph, color = {"ok": ("check_circle", "#7FD6C8"), "warn": ("alert", "#F2C46D"), "info": ("info", "#B7C2C8")}[kind]
+        glyph, color = {"ok": ("check_circle", "#F5F5F7"), "warn": ("alert", "#FF8F52"), "info": ("info", "#A1A1A8")}[kind]
+        self._dress()
         self._icon.setPixmap(icons.pixmap(glyph, color, 18))
         metrics = self._text.fontMetrics()
         self._text.setText(metrics.elidedText(text, Qt.TextElideMode.ElideMiddle, max(240, self._host.width() - self._inset - 320)))
@@ -191,7 +205,7 @@ class Toast(QFrame):
         self.dismiss()
 
     def _place(self) -> None:
-        self.move(self._inset + (self._host.width() - self._inset - self.width()) // 2, 16)
+        self.move(self._inset + (self._host.width() - self._inset - self.width()) // 2, 18)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         if obj is self._host and event.type() == QEvent.Type.Resize and self.isVisible():
@@ -213,10 +227,10 @@ class _MessageDialog(AppDialog):
         row = QHBoxLayout()
         row.setSpacing(14)
         glyph, color, tint = {
-            "info": ("info", C["brand"], C["brand_soft"]),
-            "ask": ("info", C["brand"], C["brand_soft"]),
-            "warn": ("alert", C["amber"], C["amber_soft"]),
-            "danger": ("alert", C["red"], C["red_soft"]),
+            "info": ("info", C["ink"], C["well"]),
+            "ask": ("info", C["ink"], C["well"]),
+            "warn": ("alert", C["amber"], C["well"]),
+            "danger": ("alert", C["red_text"], C["red_soft"]),
         }[kind]
         badge = QLabel()
         badge.setFixedSize(40, 40)

@@ -164,10 +164,15 @@ def task_markdown(record):
 
 
 def search_text(record):
+    marker_notes = " ".join(
+        str(m.get("note", "")) for m in getattr(record, "marker_notes", []) if isinstance(m, dict)
+    )
     return "\n".join(
         (
             record.title,
             "科研组会 " + record.project + " " + " ".join(record.advisor_names()) if record.is_research else "",
+            getattr(record, "context_notes", "") or "",
+            marker_notes,
             record.minutes_markdown,
             record.format_transcript_text(False),
             task_markdown(record) if record.tasks else "",

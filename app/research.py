@@ -127,6 +127,24 @@ def is_assignment(text):
     )
 
 
+def _sentences(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"(?<=[。！？!?；;])", text) if p.strip()]
+
+
+def _has_factual_progress(text: str) -> bool:
+    """True when at least one clause states completed work/results without speculation or future commitment."""
+    parts = _sentences(text) or [text.strip()]
+    for clause in parts:
+        if (
+            PROGRESS.search(clause)
+            and not IDEA.search(clause)
+            and not FUTURE.search(clause)
+            and not is_assignment(clause)
+        ):
+            return True
+    return False
+
+
 def classify(record, i):
     seg = record.segments[i]
     t = seg.text.strip()
@@ -143,7 +161,7 @@ def classify(record, i):
         cats.add("idea")
     if is_assignment(t):
         cats.add("task")
-    if PROGRESS.search(t) and ("idea" not in cats and "task" not in cats and not FUTURE.search(t)):
+    if _has_factual_progress(t):
         cats.add("progress")
     return cats
 
@@ -287,7 +305,13 @@ def read_picks(text, rows):
         if cat == "task" and not is_assignment(row["text"]):
             continue
         if cat == "progress" and (
-            IDEA.search(row["text"]) or FUTURE.search(row["text"]) or is_assignment(row["text"])
+            IDEA.search(quote)
+            or FUTURE.search(quote)
+            or is_assignment(quote)
+            or not any(
+                not (IDEA.search(s) or FUTURE.search(s) or is_assignment(s))
+                for s in (_sentences(row["text"]) or [row["text"]])
+            )
         ):
             continue
         picks[(key - 1, cat)] = True
@@ -440,3 +464,77 @@ def previous_meeting(current, records):
         key=lambda row: (row.created_at, row.meeting_id),
         default=None,
     )
+
+
+def project_meetings(project: str, records: list[MeetingRecord]) -> list[MeetingRecord]:
+    """Return all completed research meetings belonging to the exact same project, newest first."""
+    key = (project or "").strip()
+    if not key:
+        return []
+    matched = [
+        row
+        for row in records
+        if row.is_research and not row.draft and row.project.strip() == key
+    ]
+    matched.sort(key=lambda row: (row.created_at, row.meeting_id), reverse=True)
+    return matched
+
+
+def carry_over_tasks(target: MeetingRecord, source: MeetingRecord) -> int:
+    """Copy unfinished tasks from source meeting into target without duplicating existing ones."""
+    from app.review import merge_tasks
+
+    if not source.tasks_initialized and source.minutes_markdown:
+        merge_tasks(source)
+    if not target.tasks_initialized and target.minutes_markdown:
+        merge_tasks(target)
+    seen = {(t.get("text", "").strip(), t.get("owner", "").strip()) for t in target.tasks}
+    added = 0
+    for t in source.tasks:
+        if t.get("done"):
+            continue
+        text = str(t.get("text", "")).strip()
+        owner = str(t.get("owner", "")).strip()
+        if not text or (text, owner) in seen:
+            continue
+        target.tasks.append(
+            {
+                "text": text,
+                "owner": owner,
+                "due": str(t.get("due", "")).strip(),
+                "done": False,
+                "time": None,
+                "carried_from": source.created_at[:10] or source.title,
+            }
+        )
+        seen.add((text, owner))
+        added += 1
+    if added:
+        target.tasks_initialized = True
+    return added
+
+
+def project_ideas(project: str, records: list[MeetingRecord]) -> list[dict]:
+    """Collect candidate hypotheses/problems across all completed meetings of a project with status."""
+    items: list[dict] = []
+    for rec in project_meetings(project, records):
+        for i, seg in enumerate(rec.segments):
+            cats = classify(rec, i)
+            if "idea" not in cats and "problem" not in cats:
+                continue
+            status = rec.idea_statuses.get(str(i), "待验证")
+            kind = "待验证想法" if "idea" in cats else "实验问题"
+            items.append(
+                {
+                    "meeting_id": rec.meeting_id,
+                    "meeting_title": rec.title,
+                    "created_at": rec.created_at,
+                    "seg_index": i,
+                    "speaker": rec.resolved_speaker(seg.speaker),
+                    "time": round(seg.start),
+                    "kind": kind,
+                    "text": seg.text.strip(),
+                    "status": status,
+                }
+            )
+    return items

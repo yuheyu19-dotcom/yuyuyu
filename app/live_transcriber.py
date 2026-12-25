@@ -23,6 +23,7 @@ from typing import Callable
 import numpy as np
 import sherpa_onnx
 
+from app import speakers
 from app.audio_utils import TARGET_SAMPLE_RATE, suppress_speaker_bleed
 from app.config import AppConfig
 from app.glossary import Glossary
@@ -117,7 +118,7 @@ class LiveTranscriber:
         self._extractor = None
         self._glossary: Glossary | None = None
         self._voiceprints: VoiceprintDB | None = None
-        self._clusters: list[tuple[str, np.ndarray, int]] = []  # (label, mean vector, count)
+        self._clusters: list[tuple[str, np.ndarray, float]] = []  # (label, mean vector, seconds heard)
 
     # -- called from the UI / audio threads ---------------------------------
 
@@ -391,11 +392,13 @@ class LiveTranscriber:
             return fallback if final else ""
         if self._clusters:
             best = max(range(len(self._clusters)), key=lambda i: float(np.dot(self._clusters[i][1], vec)))
-            label, mean, count = self._clusters[best]
-            if float(np.dot(mean, vec)) >= float(np.clip(self.config.speaker_similarity_threshold, 0.18, 0.72)):
+            label, mean, secs = self._clusters[best]
+            now = len(clip) / SR
+            odds = speakers.evidence(mean, secs, max(1, round(secs / 3)), vec, now, 1)
+            if odds + speakers.leaning(self.config.speaker_similarity_threshold) >= 0:
                 if final:
-                    merged = mean * min(count, 12) + vec
-                    self._clusters[best] = (label, merged / (np.linalg.norm(merged) + 1e-8), count + 1)
+                    merged = mean * min(secs, 40.0) + vec * now
+                    self._clusters[best] = (label, merged / (np.linalg.norm(merged) + 1e-8), secs + now)
                 return label
             if final and len(clip) < int(1.5 * SR):
                 return label  # too short to trust as a brand-new voice
@@ -405,5 +408,5 @@ class LiveTranscriber:
         if limit > 0 and len(self._clusters) >= limit:
             return max(self._clusters, key=lambda c: float(np.dot(c[1], vec)))[0]
         label = _speaker_label(len(self._clusters))
-        self._clusters.append((label, vec, 1))
+        self._clusters.append((label, vec, len(clip) / SR))
         return label

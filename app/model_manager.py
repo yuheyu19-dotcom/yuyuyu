@@ -132,7 +132,7 @@ class ModelManager:
         missing = [spec.display_name for spec, ok in self.get_status() if not ok]
         if missing:
             raise FileNotFoundError(
-                "以下离线语音模型尚未下载，请先在「模型管理」中一键下载：\n- "
+                "以下离线语音模型尚未下载，请先在「设置 → 模型 → 离线语音模型」中一键下载：\n- "
                 + "\n- ".join(missing)
             )
 
